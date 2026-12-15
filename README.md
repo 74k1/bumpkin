@@ -68,8 +68,12 @@ bumpkin update --maintainer 74k1 --root $HOME/dev/tixpkgs --commit --gc
 **updateScripts:** Nix builds a bare-path script (for example `./update.sh`) into a
 read-only file in the Nix store. A script that writes next to itself then fails. If the
 package directory in the checkout contains a file with identical content, bumpkin runs
-that copy instead. The checkout directory is writable. If an updateScript fails,
-bumpkin reports the error and does not fall back to the native updater.
+that copy instead. The checkout directory is writable.
+
+Each `updateScript` has 30 minutes to run. This limit does not apply to the
+separate package build. On timeout, bumpkin stops the script and its process
+group. If a script fails or times out, bumpkin reports the failure without trying
+the native updater. With `--maintainer`, it continues with the next package.
 
 Like nixpkgs' `update.py`, bumpkin runs updateScripts with `UPDATE_NIX_ATTR_PATH`,
 `UPDATE_NIX_NAME`, `UPDATE_NIX_PNAME` and `UPDATE_NIX_OLD_VERSION` set, so
@@ -217,6 +221,6 @@ systemctl list-timers 'bumpkin-*'
 
 ## Requirements
 
-Runtime: `nix` (with flakes), `git`, `curl`. Optional: `gh` (GitHub CLI), `gnupg` (GPG signing), `openssh` (SSH push).
+Runtime: `nix` (with flakes), `git`, `curl`, `kill` (to stop the script's process group on timeout). Optional: `gh` (GitHub CLI), `gnupg` (GPG signing), `openssh` (SSH push).
 
 Repository shape: flake root with `flake.nix`, packages at `packages.$system.<attr>` or `legacyPackages.$system.<attr>`.

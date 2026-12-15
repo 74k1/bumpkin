@@ -1,10 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::Write,
+    io::{self, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{Args, forge, git, nix};
@@ -321,6 +322,30 @@ fn writable_script_copy(package_file: Option<&Path>, store_script: &Path) -> Opt
     None
 }
 
+fn update_script_status(command: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
+    let mut child = command.process_group(0).spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+
+    // A negative PID targets the script's entire group, not just its shell.
+    let group = format!("-{}", child.id());
+    if !Command::new("kill").args(["-KILL", &group]).status().is_ok_and(|s| s.success()) {
+        warn!("could not stop process group {group}, stopping only the updateScript");
+        child.kill()?;
+    }
+    child.wait()?;
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("updateScript timed out after {timeout:?}")))
+}
+
 /// Run the package's updateScript, or the native updater when it has none.
 fn run_update_script(root: &Path, package: &str, info: &nix::PackageInfo) -> Result<(), String> {
     debug!("{package}: trying updateScript...");
@@ -336,10 +361,11 @@ fn run_update_script(root: &Path, package: &str, info: &nix::PackageInfo) -> Res
                 ("UPDATE_NIX_PNAME", &info.pname),
                 ("UPDATE_NIX_OLD_VERSION", &info.version),
             ];
-            let status = Command::new(&script)
+            let mut command = Command::new(&script);
+            command
                 .current_dir(root)
-                .envs(env.into_iter().filter(|(_, value)| !value.is_empty()))
-                .status()
+                .envs(env.into_iter().filter(|(_, value)| !value.is_empty()));
+            let status = update_script_status(&mut command, Duration::from_secs(30 * 60))
                 .map_err(|e| format!("run {}: {e}", script.display()))?;
             // No native fallback here: a broken updateScript should surface,
             // not be papered over by a different update path.
@@ -916,6 +942,25 @@ impl Drop for TempWorktree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_script_timeout_stops_the_process_group() {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "(sleep 1; echo survived) & wait"]).stdout(writer);
+        let result = update_script_status(&mut command, Duration::from_millis(100));
+        drop(command);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(io::read_to_string(reader).unwrap(), "");
+    }
+
+    #[test]
+    fn update_script_preserves_exit_status() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 124"]);
+        let status = update_script_status(&mut command, Duration::from_secs(5)).unwrap();
+        assert_eq!(status.code(), Some(124));
+    }
 
     #[test]
     fn version_linked_prefix_from_rev_tag_and_url() {

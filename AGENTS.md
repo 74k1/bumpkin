@@ -39,13 +39,20 @@ Bumpkin is a Rust/Nix flake upkeep bot. It should work for arbitrary flake packa
      dependency hashes, run `nix build`, read the `got:` hashes from the
      mismatch errors, loop until none remain. Nix runs the fetcher, so every
      fetcher is supported without bot-side prefetch code.
+   - the src hash is found in the file by its evaluated value (`src.outputHash`),
+     so per-system hash tables work. The host cannot run the fetchers of other
+     systems, so their hashes come from `nix store prefetch-file` (single-file
+     sources only; systems where `meta.available` is false are skipped). Systems
+     that share a src hash and URL are refreshed together; systems sharing a
+     hash with different URLs are rejected. A failed hash refresh restores the
+     original package file.
    - requires a version-linked source: a `rev`/`tag`/`url` assignment
      referencing `${version}` (or bare `version`/`finalAttrs.version`);
      pinned-rev packages are skipped.
    - the package file comes from `meta.position` (no hardcoded `pkgs/` layout).
-   - `rev`/`tag`/`url` and the src hash are looked up inside the
+   - `rev`/`tag`/`url` and src hashes are looked up inside the
      `src = fetcher { ... }` attrset first (whole file as fallback), so
-     `fetchpatch` URLs/hashes are not mistaken for the source.
+     `fetchpatch` URLs/comments outside `src` are left alone.
 
 ## Project layout
 

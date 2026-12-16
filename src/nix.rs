@@ -33,6 +33,21 @@ pub struct PackageInfo {
     pub git_repo_url: String,
     /// `src.urls` (or `[src.url]`) of the source derivation.
     pub urls: Vec<String>,
+    /// `src.outputHash`. Fetchers pass the hash through unchanged, so this is
+    /// the value as written in the package file.
+    pub src_hash: String,
+    /// Download URL if `src` is a single file (flat hash), otherwise "".
+    pub src_flat_url: String,
+}
+
+/// The source of a package on one system.
+#[derive(Debug)]
+pub struct SystemSrc {
+    pub system: String,
+    /// `src.outputHash`, as for [`PackageInfo::src_hash`].
+    pub hash: String,
+    /// The download URL if `src` is a single file (flat hash), otherwise "".
+    pub url: String,
 }
 
 fn installable(root: &Path, package: &str) -> String {
@@ -177,10 +192,68 @@ pub fn package_info(root: &Path, package: &str) -> Result<PackageInfo, String> {
             "homepage" => info.homepage = value.to_string(),
             "gitRepoUrl" => info.git_repo_url = value.to_string(),
             "url" if !value.is_empty() => info.urls.push(value.to_string()),
+            "srcHash" => info.src_hash = value.to_string(),
+            "srcFlatUrl" => info.src_flat_url = value.to_string(),
             _ => {}
         }
     }
     Ok(info)
+}
+
+/// Sources of `package` on the systems other than the current one where it
+/// is available. Binary releases have one per system.
+pub fn other_system_srcs(root: &Path, package: &str) -> Result<Vec<SystemSrc>, String> {
+    let stdout = eval(&other_system_srcs_expr(&flake_ref(root)?, package))
+        .map_err(|e| format!("eval sources of other systems failed:\n{e}"))?;
+    Ok(stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some(SystemSrc {
+                system: fields.next()?.to_string(),
+                hash: fields.next()?.to_string(),
+                url: fields.next()?.to_string(),
+            })
+        })
+        .collect())
+}
+
+/// SRI hash of the file at `url`, downloaded by `nix store prefetch-file`.
+pub fn prefetch_file(url: &str) -> Result<String, String> {
+    let out = nix_cmd()
+        .args(["store", "prefetch-file", "--json", url])
+        .output()
+        .map_err(|e| format!("nix store prefetch-file: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("prefetch {url} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    // {"hash":"sha256-...","storePath":"/nix/store/..."}
+    let json = String::from_utf8_lossy(&out.stdout);
+    parse_prefetch_hash(&json)
+        .ok_or_else(|| format!("no hash in nix store prefetch-file output: {json}"))
+}
+
+fn parse_prefetch_hash(json: &str) -> Option<String> {
+    json.split("\"hash\"").skip(1).find_map(|rest| {
+        let value = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        let hash = &value[..value.find('"')?];
+        (!hash.is_empty()).then(|| hash.to_string())
+    })
+}
+
+#[test]
+fn parse_prefetch_hash_handles_formatting_variants() {
+    assert_eq!(
+        parse_prefetch_hash(r#"{"hash":"sha256-abc=","storePath":"/nix/store/x"}"#).as_deref(),
+        Some("sha256-abc=")
+    );
+    assert_eq!(
+        parse_prefetch_hash("{\n  \"storePath\": \"/nix/store/hash\",\n  \"hash\" : \"sha256-xyz=\"\n}")
+            .as_deref(),
+        Some("sha256-xyz=")
+    );
+    assert_eq!(parse_prefetch_hash(r#"{"hash":""}"#), None);
+    assert_eq!(parse_prefetch_hash(r#"{"storePath":"/nix/store/x"}"#), None);
 }
 
 /// Run the built package's binaries with `--version` / `-V` / `--help` and
@@ -295,6 +368,11 @@ let
       else if src ? url then [ (builtins.toString src.url) ]
       else []);
     in if r.success then r.value else [];
+  srcFlatUrl =
+    let r = builtins.tryEval (
+      if src == null || (src.outputHashMode or "flat") != "flat" then ""
+      else builtins.toString (builtins.head ((src.urls or [ ]) ++ [ (src.url or "") ])));
+    in if r.success then r.value else "";
 in builtins.concatStringsSep "\n" ([
   ("file\t" + relPosition package)
   ("name\t" + str (package.name or ""))
@@ -304,7 +382,31 @@ in builtins.concatStringsSep "\n" ([
   ("changelog\t" + str (package.meta.changelog or ""))
   ("homepage\t" + str (package.meta.homepage or ""))
   ("gitRepoUrl\t" + (if src == null then "" else str (src.gitRepoUrl or "")))
+  ("srcHash\t" + (if src == null then "" else str (src.outputHash or "")))
+  ("srcFlatUrl\t" + srcFlatUrl)
 ] ++ map (u: "url\t" + u) urls)
+"#,
+        package = escape_nix_string(package)
+    )
+}
+
+fn other_system_srcs_expr(flake_ref: &str, package: &str) -> String {
+    format!(
+        r#"
+let
+  flake = builtins.getFlake "{flake_ref}";
+  {PRELUDE}
+  systems = builtins.attrNames ((flake.packages or {{}}) // (flake.legacyPackages or {{}}));
+  line = s:
+    let
+      package = flake.packages.${{s}}."{package}" or flake.legacyPackages.${{s}}."{package}" or null;
+      src = package.src;
+      url = builtins.head ((src.urls or [ ]) ++ [ (src.url or "") ]);
+      r = builtins.tryEval (
+        if package == null || !(package.meta.available or true) || !(package ? src.outputHash) then ""
+        else s + "\t" + src.outputHash + "\t" + (if (src.outputHashMode or "flat") == "flat" then builtins.toString url else ""));
+    in if r.success then r.value else "";
+in builtins.concatStringsSep "\n" (map line (builtins.filter (s: s != system) systems))
 "#,
         package = escape_nix_string(package)
     )

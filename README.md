@@ -88,9 +88,13 @@ host: GitHub, GitLab, sourcehut, Codeberg, Gitea, ...), then writes fake
 src/dependency hashes and lets `nix build` report the real ones. Since Nix runs
 the fetcher itself, every fetcher is supported as long as the source is
 git-hosted and version-linked (`rev`/`tag`/`url` referencing `${version}`
-or bare `rev = version;`). `rev`/`tag`/`url` and the src hash are read from
-the `src = fetcher { ... }` attrset first, so patch URLs and hashes elsewhere in
-the file are left alone. The package file is located via `meta.position`.
+or bare `rev = version;`). `rev`/`tag`/`url` and src hashes are read from the
+`src = fetcher { ... }` attrset first (falling back to the whole file), so patch
+URLs and comments elsewhere in the file are left alone. The src hash is found by
+its evaluated value (`src.outputHash`), so a table of per-system hashes works
+too: the build reports the hash for the current system, and the sources of the
+other available systems are downloaded with `nix store prefetch-file`
+(single-file sources only). The package file is located via `meta.position`.
 
 **Forge backends:** `auto` (for github.com the `gh` CLI if it is installed, otherwise the REST API of the `origin` host: GitHub, or Gitea/Forgejo at `https://<host>/api/v1`), `gh`, `api`. Per-package branches are force-pushed unless the remote already has the same content, so an open PR is updated in place instead of duplicated.
 

@@ -394,13 +394,15 @@ fn run_update_script(root: &Path, package: &str, info: &nix::PackageInfo) -> Res
 /// 3. Rewrite the version, set the src + dependency hashes to the fake hash,
 ///    and let `nix build` report the real ones - Nix runs the fetcher itself,
 ///    so this supports every fetcher without bot-side prefetch logic.
+/// 4. The host cannot run the fetchers of other systems, so download their
+///    sources (per-system hashes of binary releases) to hash them.
 fn native_fetcher_update(root: &Path, package: &str, info: &nix::PackageInfo) -> Result<(), String> {
     debug!("{package}: trying native fetcher...");
     let Some(file) = info.file.as_deref() else {
         return Err(unsupported("no package file (meta.position) inside the flake"));
     };
-    let mut text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let Some(old_version) = extract_assignment(&text, "version") else {
+    let original = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let Some(old_version) = extract_assignment(&original, "version") else {
         return Err(unsupported("could not find a version assignment"));
     };
 
@@ -408,8 +410,8 @@ fn native_fetcher_update(root: &Path, package: &str, info: &nix::PackageInfo) ->
     // ${version}); otherwise bumping the version would not change the source.
     // Look in the src fetcher first so an unrelated url (patches, etc.) can't
     // win; fall back to the whole file for src attrs bound elsewhere.
-    let Some(prefix) = version_linked_prefix(src_scope(&text), &old_version)
-        .or_else(|| version_linked_prefix(&text, &old_version))
+    let Some(prefix) = version_linked_prefix(src_scope(&original), &old_version)
+        .or_else(|| version_linked_prefix(&original, &old_version))
     else {
         return Err(unsupported(
             "src is not version-linked (no rev/tag/url containing ${version})",
@@ -428,38 +430,130 @@ fn native_fetcher_update(root: &Path, package: &str, info: &nix::PackageInfo) ->
     }
     debug!("{package}: {old_version} -> {latest}");
 
+    // The src hashes are found by their evaluated values, so a table of
+    // per-system hashes works as well as a literal in the fetcher. Systems
+    // that share the current system's src are refreshed with it.
+    let other_srcs = validate_system_srcs(
+        &original,
+        &info.src_hash,
+        &info.src_flat_url,
+        nix::other_system_srcs(root, package)?,
+    )?;
+
     let old_version_assignment = format!("version = \"{old_version}\";");
-    if !text.contains(&old_version_assignment) {
+    if !original.contains(&old_version_assignment) {
         return Err("could not replace version assignment safely".to_string());
     }
-    text = text.replacen(
+    let mut bumped = original.replacen(
         &old_version_assignment,
         &format!("version = \"{latest}\";"),
         1,
     );
-    // Fake out the src hash and all known dependency hashes, then let Nix
-    // compute the real ones.
-    text = replace_src_hash(&text, FAKE_HASH)?;
 
     // Keep rev/tag in sync when it is a literal (not a template or
     // bare variable reference).  Only rewrite when the old value equals
     // `prefix + old_version`.
     for key in ["rev", "tag"] {
-        let Some(value) = extract_assignment(src_scope(&text), key) else {
+        let Some(value) = extract_assignment(src_scope(&bumped), key) else {
             continue;
         };
         if value == format!("{prefix}{old_version}") {
             let old_assignment = format!("{key} = \"{value}\";");
             let new_assignment = format!("{key} = \"{prefix}{latest}\";");
-            let (start, end) = src_block_range(&text).unwrap_or((0, text.len()));
-            let scope = text[start..end].replacen(&old_assignment, &new_assignment, 1);
-            text.replace_range(start..end, &scope);
+            let (start, end) = src_block_range(&bumped).unwrap_or((0, bumped.len()));
+            let scope = bumped[start..end].replacen(&old_assignment, &new_assignment, 1);
+            bumped.replace_range(start..end, &scope);
         }
     }
-    text = replace_dep_hashes_with_fake(&text);
-    fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))?;
 
-    refresh_fake_hashes(root, package, file)
+    // Resolve the host src hash before faking dependency hashes so repeated
+    // literals for systems sharing the host's src are all refreshed in one
+    // build without confusing `refresh_fake_hashes`. Restore the original file
+    // if any post-write step fails so in-place updates stay consistent.
+    with_file_rollback(file, &original, || {
+        let new_src_hash = resolve_src_hash(root, package, file, &bumped, &info.src_hash)?;
+        let text = replace_hash_in_scope(&bumped, &info.src_hash, &new_src_hash)?;
+        let with_fake_deps = replace_dep_hashes_with_fake(&text);
+        fs::write(file, &with_fake_deps).map_err(|e| format!("write {}: {e}", file.display()))?;
+        if with_fake_deps != text {
+            refresh_fake_hashes(root, package, file)?;
+        }
+        refresh_other_src_hashes(root, package, file, &other_srcs)
+    })
+}
+
+/// Run `action`; if it fails, restore `file` to `original` so in-place updates
+/// do not leave half-updated versions or stale per-system hashes behind.
+fn with_file_rollback(
+    file: &Path,
+    original: &str,
+    action: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let result = action();
+    if result.is_err()
+        && let Err(restore_err) = fs::write(file, original)
+    {
+        warn!("failed to restore {} after error: {restore_err}", file.display());
+    }
+    result
+}
+
+/// Check that every available system's src hash is present in the package file,
+/// that no two systems share an old hash while pointing to different URLs, and
+/// that systems with hashes different from the host's are single-file downloads.
+/// Returns those other systems (ones sharing the host's hash are refreshed with it).
+fn validate_system_srcs(
+    text: &str,
+    host_hash: &str,
+    host_flat_url: &str,
+    other_srcs: Vec<nix::SystemSrc>,
+) -> Result<Vec<nix::SystemSrc>, String> {
+    if std::iter::once(host_hash)
+        .chain(other_srcs.iter().map(|src| src.hash.as_str()))
+        .any(|hash| hash.is_empty() || !text.contains(&format!("\"{hash}\"")))
+    {
+        return Err(unsupported("src hash not found in the package file"));
+    }
+    let mut url_by_hash: HashMap<&str, &str> = HashMap::from([(host_hash, host_flat_url)]);
+    for src in &other_srcs {
+        if let Some(&prev_url) = url_by_hash.get(src.hash.as_str()) {
+            if prev_url != src.url {
+                return Err(unsupported(
+                    "multiple systems share a src hash with different URLs",
+                ));
+            }
+        } else {
+            url_by_hash.insert(&src.hash, &src.url);
+        }
+    }
+    let other_srcs: Vec<nix::SystemSrc> =
+        other_srcs.into_iter().filter(|src| src.hash != host_hash).collect();
+    if other_srcs.iter().any(|src| src.url.is_empty()) {
+        return Err(unsupported("src of another system is not a single-file download"));
+    }
+    Ok(other_srcs)
+}
+
+/// Build once with `old_hash` replaced by `FAKE_HASH` so Nix reports the real
+/// hash of the updated host source.
+fn resolve_src_hash(
+    root: &Path,
+    package: &str,
+    file: &Path,
+    bumped: &str,
+    old_hash: &str,
+) -> Result<String, String> {
+    let faked = replace_hash_in_scope(bumped, old_hash, FAKE_HASH)?;
+    fs::write(file, faked).map_err(|e| format!("write {}: {e}", file.display()))?;
+    debug!("{package}: building to compute src hash...");
+    let (built, log) = nix::build_package_with_log(root, package)?;
+    extract_wanted_hashes(&log).into_iter().next().ok_or_else(|| {
+        if built {
+            "build did not report a hash mismatch for the fake src hash".to_string()
+        } else {
+            format!("could not extract wanted hash from build output\n{log}")
+        }
+    })
 }
 
 /// The well-known fake hash accepted by all Nix fetchers.
@@ -491,6 +585,55 @@ fn refresh_fake_hashes(root: &Path, package: &str, file: &Path) -> Result<(), St
         }
         fs::write(file, &text).map_err(|e| format!("write {}: {e}", file.display()))?;
     }
+}
+
+/// Match each pre-update other-system src to its post-update download URL,
+/// deduplicated by old hash so systems sharing a source are prefetched once.
+fn plan_other_src_updates<'a>(
+    before: &'a [nix::SystemSrc],
+    after: &'a [nix::SystemSrc],
+) -> Result<Vec<(&'a str, &'a str, &'a str)>, String> {
+    let mut plan: Vec<(&str, &str, &str)> = Vec::new();
+    let mut url_by_old_hash: HashMap<&str, &str> = HashMap::new();
+    for old in before {
+        let new = after
+            .iter()
+            .find(|src| src.system == old.system && !src.url.is_empty())
+            .ok_or_else(|| format!("no single-file src for {} after the update", old.system))?;
+        if let Some(&prev_url) = url_by_old_hash.get(old.hash.as_str()) {
+            if prev_url != new.url {
+                return Err(format!(
+                    "systems sharing src hash {} diverged to different URLs after the update",
+                    old.hash
+                ));
+            }
+            continue;
+        }
+        url_by_old_hash.insert(&old.hash, &new.url);
+        plan.push((&old.system, &old.hash, &new.url));
+    }
+    Ok(plan)
+}
+
+/// Nix reports only the hashes of what the current system fetches, so the
+/// updated sources of the other systems are downloaded to hash them.
+fn refresh_other_src_hashes(
+    root: &Path,
+    package: &str,
+    file: &Path,
+    before: &[nix::SystemSrc],
+) -> Result<(), String> {
+    if before.is_empty() {
+        return Ok(());
+    }
+    let after = nix::other_system_srcs(root, package)?;
+    let plan = plan_other_src_updates(before, &after)?;
+    let mut text = fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    for (system, old_hash, new_url) in plan {
+        debug!("{package}: downloading the {system} src to hash it");
+        text = replace_hash_in_scope(&text, old_hash, &nix::prefetch_file(new_url)?)?;
+    }
+    fs::write(file, text).map_err(|e| format!("write {}: {e}", file.display()))
 }
 
 /// Find the tag prefix from the first rev/tag/url assignment that references
@@ -701,20 +844,25 @@ fn src_scope(text: &str) -> &str {
     src_block_range(text).map_or(text, |(start, end)| &text[start..end])
 }
 
-fn replace_src_hash(text: &str, new_hash: &str) -> Result<String, String> {
-    let src_pos = assignment_value_start(text, "src").ok_or("missing src assignment")?;
-    // Prefer the src fetcher's own attrset; fall back to "anything after src".
-    let (scope_start, scope_end) = src_block_range(text).unwrap_or((src_pos, text.len()));
-    let scope = &text[scope_start..scope_end];
-    let value_start = ["hash", "sha256"]
-        .into_iter()
-        .filter_map(|name| assignment_value_start(scope, name))
-        .filter(|&pos| scope[pos..].starts_with('"'))
-        .min()
-        .ok_or("missing src hash")?;
-    let start = scope_start + value_start + 1;
-    let end = start + text[start..].find('"').ok_or("unterminated src hash")?;
-    Ok(format!("{}{new_hash}{}", &text[..start], &text[end..]))
+/// Replace every quoted occurrence of `old_hash` with `new_hash`, preferring
+/// the `src = fetcher { ... }` attrset when the hash appears there and falling
+/// back to the whole file (e.g. a `let` hash table outside `src`).
+fn replace_hash_in_scope(text: &str, old_hash: &str, new_hash: &str) -> Result<String, String> {
+    if old_hash.is_empty() {
+        return Err(unsupported("src hash not found in the package file"));
+    }
+    let needle = format!("\"{old_hash}\"");
+    let replacement = format!("\"{new_hash}\"");
+    let (start, end) = src_block_range(text)
+        .filter(|&(s, e)| text[s..e].contains(&needle))
+        .unwrap_or((0, text.len()));
+    if !text[start..end].contains(&needle) {
+        return Err(unsupported("src hash not found in the package file"));
+    }
+    let mut out = text.to_string();
+    let replaced = text[start..end].replace(&needle, &replacement);
+    out.replace_range(start..end, &replaced);
+    Ok(out)
 }
 
 const DEPENDENCY_HASH_KEYS: [&str; 9] = [
@@ -1082,24 +1230,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn src_hash_replacement_supports_hash_and_sha256() {
-        let hashed = replace_src_hash(
-            "src = fetchurl {\n  hash = \"sha256-old\";\n};",
-            "sha256-new",
-        )
-        .unwrap();
-        assert!(hashed.contains("hash = \"sha256-new\""));
-        let sha = replace_src_hash(
-            "src = fetchurl {\n  sha256 = \"sha256-old\";\n};",
-            "sha256-new",
-        )
-        .unwrap();
-        assert!(sha.contains("sha256 = \"sha256-new\""));
-    }
-
-    // A patch hash (or any other fetcher) after `src = ` must not be mistaken
-    // for the src hash, and `outputHash`-style names must not match `hash`.
+    // A patch (or any other fetcher) after `src = ` must not be mistaken
+    // for the src.
     const SRC_WITH_PATCH: &str = r#"
   src = fetchFromGitHub {
     owner = "o";
@@ -1115,17 +1247,6 @@ mod tests {
   ];
 "#;
 
-    #[test]
-    fn src_hash_replacement_stays_inside_src_block() {
-        let reordered = SRC_WITH_PATCH.replace(
-            "    rev = \"v1.0\";\n    hash = \"sha256-src\";\n",
-            "    outputHash = \"x\";\n    rev = \"v1.0\";\n    sha256 = \"sha256-src\";\n",
-        );
-        let hashed = replace_src_hash(&reordered, "sha256-new").unwrap();
-        assert!(hashed.contains("sha256 = \"sha256-new\""));
-        assert!(hashed.contains("outputHash = \"x\""));
-        assert!(hashed.contains("hash = \"sha256-patch\""));
-    }
 
     #[test]
     fn src_scope_prefers_src_fetcher_over_patch_urls() {
@@ -1135,6 +1256,169 @@ mod tests {
             Some("v")
         );
         assert_eq!(src_block_range("src = ./.;\nfoo = { };"), None);
+    }
+
+    #[test]
+    fn hash_replacement_prefers_src_block_and_falls_back_to_file() {
+        let with_comment = format!("# old: \"sha256-src\"\n{SRC_WITH_PATCH}");
+        let replaced = replace_hash_in_scope(&with_comment, "sha256-src", "sha256-new").unwrap();
+        assert!(replaced.contains("# old: \"sha256-src\""));
+        assert!(replaced.contains("hash = \"sha256-new\""));
+        assert!(replaced.contains("hash = \"sha256-patch\""));
+
+        let let_table = r#"
+let
+  hashes = {
+    x86_64-linux = "sha256-linux";
+    x86_64-darwin = "sha256-mac";
+    aarch64-darwin = "sha256-mac";
+  };
+in
+stdenv.mkDerivation {
+  src = fetchurl {
+    url = "https://example.com/app.tar.gz";
+    hash = hashes.${system};
+  };
+}
+"#;
+        let updated = replace_hash_in_scope(let_table, "sha256-mac", "sha256-mac-new").unwrap();
+        assert_eq!(updated.matches("\"sha256-mac-new\"").count(), 2);
+        assert!(!updated.contains("\"sha256-mac\""));
+        assert!(updated.contains("x86_64-linux = \"sha256-linux\""));
+        assert!(replace_hash_in_scope(let_table, "sha256-missing", "sha256-x").is_err());
+    }
+
+    #[test]
+    fn hash_replacement_updates_duplicate_literals_inside_src_block() {
+        let inline_table = r#"
+  src = fetchurl {
+    url = "https://example.com/app.tar.gz";
+    hash = {
+      x86_64-darwin = "sha256-mac";
+      aarch64-darwin = "sha256-mac";
+      x86_64-linux = "sha256-linux";
+    }.${system};
+  };
+"#;
+        let updated = replace_hash_in_scope(inline_table, "sha256-mac", "sha256-mac-new").unwrap();
+        assert_eq!(updated.matches("\"sha256-mac-new\"").count(), 2);
+        assert!(updated.contains("x86_64-linux = \"sha256-linux\""));
+    }
+
+    #[test]
+    fn validate_system_srcs_handles_shared_and_rejects_conflicting_hashes() {
+        let sys = |system: &str, hash: &str, url: &str| nix::SystemSrc {
+            system: system.to_string(),
+            hash: hash.to_string(),
+            url: url.to_string(),
+        };
+        let file = r#"
+  hashes = {
+    x86_64-darwin = "sha256-mac";
+    aarch64-darwin = "sha256-mac";
+    x86_64-linux = "sha256-linux";
+  };
+"#;
+        // Same hash + same URL as host: filtered out (refreshed with host).
+        let others = validate_system_srcs(
+            file,
+            "sha256-mac",
+            "https://example.com/universal.dmg",
+            vec![
+                sys("aarch64-darwin", "sha256-mac", "https://example.com/universal.dmg"),
+                sys("x86_64-linux", "sha256-linux", "https://example.com/linux.tar.gz"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].system, "x86_64-linux");
+
+        // Same hash as host but different URL: ambiguous, rejected.
+        let conflict = validate_system_srcs(
+            file,
+            "sha256-mac",
+            "https://example.com/x64.dmg",
+            vec![sys("aarch64-darwin", "sha256-mac", "https://example.com/arm64.dmg")],
+        );
+        assert!(conflict.unwrap_err().starts_with(UNSUPPORTED));
+
+        // Two other systems sharing a hash with different URLs: rejected.
+        let other_conflict = validate_system_srcs(
+            file,
+            "sha256-linux",
+            "https://example.com/linux.tar.gz",
+            vec![
+                sys("x86_64-darwin", "sha256-mac", "https://example.com/x64.dmg"),
+                sys("aarch64-darwin", "sha256-mac", "https://example.com/arm64.dmg"),
+            ],
+        );
+        assert!(other_conflict.unwrap_err().starts_with(UNSUPPORTED));
+
+        // Non-flat other system with different hash: rejected.
+        let non_flat = validate_system_srcs(
+            file,
+            "sha256-mac",
+            "https://example.com/universal.dmg",
+            vec![sys("x86_64-linux", "sha256-linux", "")],
+        );
+        assert!(non_flat.unwrap_err().starts_with(UNSUPPORTED));
+    }
+
+    #[test]
+    fn plan_other_src_updates_dedups_shared_and_rejects_divergence() {
+        let sys = |system: &str, hash: &str, url: &str| nix::SystemSrc {
+            system: system.to_string(),
+            hash: hash.to_string(),
+            url: url.to_string(),
+        };
+        let before = vec![
+            sys("x86_64-darwin", "sha256-mac", "https://example.com/v1/universal.dmg"),
+            sys("aarch64-darwin", "sha256-mac", "https://example.com/v1/universal.dmg"),
+            sys("aarch64-linux", "sha256-arm", "https://example.com/v1/arm.tar.gz"),
+        ];
+        let after = vec![
+            sys("x86_64-darwin", "sha256-mac", "https://example.com/v2/universal.dmg"),
+            sys("aarch64-darwin", "sha256-mac", "https://example.com/v2/universal.dmg"),
+            sys("aarch64-linux", "sha256-arm", "https://example.com/v2/arm.tar.gz"),
+        ];
+        let plan = plan_other_src_updates(&before, &after).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                ("x86_64-darwin", "sha256-mac", "https://example.com/v2/universal.dmg"),
+                ("aarch64-linux", "sha256-arm", "https://example.com/v2/arm.tar.gz"),
+            ]
+        );
+
+        let diverged = vec![
+            sys("x86_64-darwin", "sha256-mac", "https://example.com/v2/x64.dmg"),
+            sys("aarch64-darwin", "sha256-mac", "https://example.com/v2/arm64.dmg"),
+            sys("aarch64-linux", "sha256-arm", "https://example.com/v2/arm.tar.gz"),
+        ];
+        assert!(plan_other_src_updates(&before, &diverged).is_err());
+    }
+
+    #[test]
+    fn file_rollback_restores_original_on_error() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = env::temp_dir().join(format!("bumpkin-rollback-{}-{stamp}", std::process::id()));
+        let original = "version = \"1.0\";\nhash = \"sha256-old\";\n";
+        fs::write(&path, original).unwrap();
+
+        let err = with_file_rollback(&path, original, || {
+            fs::write(&path, "version = \"2.0\";\nhash = \"sha256-half\";\n").unwrap();
+            Err("prefetch failed".to_string())
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let ok = with_file_rollback(&path, original, || {
+            fs::write(&path, "version = \"2.0\";\nhash = \"sha256-new\";\n").unwrap();
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert!(fs::read_to_string(&path).unwrap().contains("2.0"));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

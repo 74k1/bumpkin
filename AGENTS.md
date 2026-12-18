@@ -66,13 +66,14 @@ src/
                  #   updateScript, version check, dependents, closure diff
   git.rs         # Git helpers: branch, commit, push, diff, remote_url
   forge.rs       # PR creation via gh CLI or curl against the GitHub / Gitea / Forgejo REST API
+  ai.rs          # Minimal capability-scoped AI repair/audit loop (OpenAI/Anthropic + Brave Search)
 modules/nixos/
   bumpkin.nix    # NixOS module: systemd timers + oneshot services
 ```
 
 ## Dependencies
 
-None. Keep it that way unless there is a very strong reason.
+Minimal (`serde` + `serde_json` for LLM API and Brave Search JSON). Keep it that way unless there is a very strong reason.
 
 - CLI parsing is the `match` in `lib.rs::parse`; `--help` is the `HELP` const. Keep both in sync.
 - Logging is the `info!` / `warn!` / `error!` / `debug!` macros in `lib.rs` (stderr);

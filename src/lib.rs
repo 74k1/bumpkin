@@ -7,6 +7,7 @@ macro_rules! warn { ($($arg:tt)*) => { log!("WARN", $($arg)*) }; }
 macro_rules! error { ($($arg:tt)*) => { log!("ERROR", $($arg)*) }; }
 macro_rules! debug { ($($arg:tt)*) => { if crate::verbose() { log!("DEBUG", $($arg)*) } }; }
 
+mod ai;
 mod forge;
 mod git;
 mod nix;
@@ -53,6 +54,12 @@ Options:
       --forge <FORGE>        auto, gh, or api [default: auto]
       --forge-api-url <URL>  REST API base URL (default: derived from origin)
       --branch-prefix <P>    Per-package branch prefix [default: bumpkin/]
+      --ai [<MODE>]          AI repair/audit: on-failure (default) or always
+      --ai-api <API>         AI protocol: auto, openai, or anthropic (env: AI_API)
+      --ai-api-url <URL>     AI API base or endpoint URL (env: AI_API_URL)
+      --ai-model <ID>        AI model ID (env: AI_MODEL)
+      --ai-max-turns <N>     Max AI turns per package [default: 20]
+      --ai-force             Re-run AI even when origin branch covers this bump
   -h, --help                 Print help
   -V, --version              Print version";
 
@@ -78,6 +85,14 @@ pub struct Args {
     pub forge_api_url: Option<String>,
     /// Per-package branches are named `{branch_prefix}{package}`.
     pub branch_prefix: String,
+    /// Optional AI mode (`on-failure` or `always`).
+    pub ai: Option<String>,
+    /// Optional AI API protocol (`auto`, `openai`, or `anthropic`).
+    pub ai_api: Option<String>,
+    pub ai_api_url: Option<String>,
+    pub ai_model: Option<String>,
+    pub ai_max_turns: usize,
+    pub ai_force: bool,
 }
 
 pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -86,6 +101,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         root: ".".into(),
         forge: "auto".into(),
         branch_prefix: "bumpkin/".into(),
+        ai_max_turns: 20,
         ..Default::default()
     };
     let mut args = args.peekable();
@@ -114,6 +130,20 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--forge" => a.forge = value()?,
             "--forge-api-url" => a.forge_api_url = Some(value()?),
             "--branch-prefix" => a.branch_prefix = value()?,
+            "--ai" => a.ai = Some(optional().unwrap_or_else(|| "on-failure".into())),
+            "--ai-api" => a.ai_api = Some(value()?),
+            "--ai-api-url" => a.ai_api_url = Some(value()?),
+            "--ai-model" => a.ai_model = Some(value()?),
+            "--ai-max-turns" => {
+                let raw = value()?;
+                a.ai_max_turns = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("--ai-max-turns expects a positive integer (got `{raw}`)"))?;
+                if a.ai_max_turns == 0 {
+                    return Err("--ai-max-turns must be at least 1".to_string());
+                }
+            }
+            "--ai-force" => a.ai_force = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -162,14 +192,15 @@ pub fn run(mut a: Args) -> Result<(), String> {
             if a.branch_prefix.is_empty() {
                 return Err("--branch-prefix must not be empty".to_string());
             }
+            let ai_cfg = ai::resolve_config(&a)?;
             if let Some(package) = a.package.as_deref() {
-                let result = update::update_package(&a.root, package, &a);
+                let result = update::update_package(&a.root, package, &a, ai_cfg.as_ref());
                 if a.gc {
                     nix::collect_garbage();
                 }
                 result
             } else if let Some(maintainer) = a.maintainer.as_deref() {
-                update::update_maintainer(&a.root, maintainer, &a)
+                update::update_maintainer(&a.root, maintainer, &a, ai_cfg.as_ref())
             } else {
                 Err("update needs --package <attr> or --maintainer <name>".to_string())
             }
@@ -209,6 +240,17 @@ mod tests {
         let a = parse_ok(&["update", "--no-build", "--commit", "--gc"]);
         assert_eq!(a.no_build, vec!["*".to_string()]);
         assert!(a.commit && a.gc);
+
+        let a = parse_ok(&["update", "--ai", "--ai-model", "my-model", "--ai-max-turns=15", "--ai-force"]);
+        assert_eq!(a.ai.as_deref(), Some("on-failure"));
+        assert_eq!(a.ai_model.as_deref(), Some("my-model"));
+        assert_eq!(a.ai_max_turns, 15);
+        assert!(a.ai_force);
+
+        let a = parse_ok(&["update", "--ai=always", "--ai-api", "anthropic", "--ai-api-url", "https://api.example.com/v1"]);
+        assert_eq!(a.ai.as_deref(), Some("always"));
+        assert_eq!(a.ai_api.as_deref(), Some("anthropic"));
+        assert_eq!(a.ai_api_url.as_deref(), Some("https://api.example.com/v1"));
     }
 
     #[test]

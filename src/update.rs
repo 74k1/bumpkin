@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{Args, forge, git, nix};
+use crate::{Args, ai, forge, git, nix};
 
 // Per-package outcomes; also the labels of the batch summary.
 const NO_CHANGES: &str = "no changes";
@@ -75,7 +75,12 @@ fn commit(root: &Path, paths: &[String], title: &str, body: &str, a: &Args) -> R
     git::commit_paths(root, paths, title, body, a.signed, &config)
 }
 
-pub fn update_maintainer(root: &Path, maintainer: &str, a: &Args) -> Result<(), String> {
+pub fn update_maintainer(
+    root: &Path,
+    maintainer: &str,
+    a: &Args,
+    ai_cfg: Option<&ai::AiConfig>,
+) -> Result<(), String> {
     let main_branch = git::current_branch(root)?;
     if a.commit {
         ensure_on_branch(&main_branch)?;
@@ -110,10 +115,10 @@ pub fn update_maintainer(root: &Path, maintainer: &str, a: &Args) -> Result<(), 
         } else {
             let result = if a.commit {
                 // Per-package branch flow: branch -> update -> build -> commit -> push -> cleanup.
-                commit_update_one(root, &main_branch, name, a)
+                commit_update_one(root, &main_branch, name, a, ai_cfg)
             } else {
                 // Temp worktree flow: no mutation of the checkout.
-                worktree_update_one(root, name)
+                worktree_update_one(root, name, a, ai_cfg)
             };
             if a.gc {
                 nix::collect_garbage();
@@ -153,12 +158,143 @@ pub fn update_maintainer(root: &Path, maintainer: &str, a: &Args) -> Result<(), 
     Ok(())
 }
 
-/// Commit-mode: branch off main, update in-place, build, commit, optionally push.
+struct VerifyResult {
+    build_ok: Option<bool>,
+    build_log: String,
+    check_results: Vec<(String, bool, String)>,
+}
+
+impl VerifyResult {
+    fn failed(&self) -> bool {
+        self.build_ok == Some(false) || self.check_results.iter().any(|(_, ok, _)| !*ok)
+    }
+
+    fn outcome_label(&self) -> &'static str {
+        if self.failed() { BUILD_FAILED } else { BUILD_OK }
+    }
+}
+
+fn run_related_checks(root: &Path, checks: &[String]) -> Vec<(String, bool, String)> {
+    checks
+        .iter()
+        .map(|check| {
+            debug!("running flake check `{check}`...");
+            match nix::build_check_with_log(root, check) {
+                Ok((ok, log)) => (check.clone(), ok, log),
+                Err(err) => (check.clone(), false, err),
+            }
+        })
+        .collect()
+}
+
+fn verify_package(
+    root: &Path,
+    package: &str,
+    a: &Args,
+    checks: &[String],
+    capture_build: bool,
+) -> Result<VerifyResult, String> {
+    if skip_build(a, package) {
+        info!("{package}: build skipped (no-build)");
+        return Ok(VerifyResult {
+            build_ok: None,
+            build_log: String::new(),
+            check_results: Vec::new(),
+        });
+    }
+    let (ok, build_log) = if capture_build {
+        nix::build_package_with_log(root, package)?
+    } else {
+        (nix::build_package(root, package)?, String::new())
+    };
+    let check_results = if ok && !checks.is_empty() {
+        run_related_checks(root, checks)
+    } else {
+        Vec::new()
+    };
+    Ok(VerifyResult { build_ok: Some(ok), build_log, check_results })
+}
+
+fn post_bump_ai_phase(verify: &VerifyResult, diff: String) -> ai::AiPhase {
+    if verify.failed() {
+        let failed_checks = verify
+            .check_results
+            .iter()
+            .filter(|(_, ok, _)| !*ok)
+            .map(|(n, _, l)| (n.clone(), l.clone()))
+            .collect();
+        ai::AiPhase::RepairBuild { build_log: verify.build_log.clone(), diff, failed_checks }
+    } else {
+        let passed_checks = verify
+            .check_results
+            .iter()
+            .filter(|(_, ok, _)| *ok)
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        ai::AiPhase::AuditBump { build_log: verify.build_log.clone(), diff, passed_checks }
+    }
+}
+
+/// Tracked diff + changed/untracked path list, so newly created untracked files
+/// (e.g. patch files) are detected alongside tracked edits.
+fn worktree_snapshot(root: &Path) -> Result<(Vec<String>, String), String> {
+    Ok((git::changed_paths(root)?, git::diff_text(root)?))
+}
+
+fn remote_branch_covers_bump(root: &Path, main_branch: &str, branch: &str, title: &str) -> bool {
+    git::remote_branch_subjects(root, main_branch, branch)
+        .iter()
+        .any(|s| s == title)
+}
+
+fn remote_branch_covers_from_version(
+    root: &Path,
+    main_branch: &str,
+    branch: &str,
+    package: &str,
+    old_version: &str,
+) -> bool {
+    let prefix = format!("feat({package}): {} -> ", shown(old_version));
+    git::remote_branch_subjects(root, main_branch, branch)
+        .iter()
+        .any(|s| s.starts_with(&prefix))
+}
+
+fn ai_commit_body(outcome: &ai::AiOutcome) -> String {
+    let mut parts = Vec::new();
+    if let Some(body) = outcome.commit_body.as_deref().or(outcome.pr_description.as_deref()) {
+        parts.push(body.trim().to_string());
+    }
+    if let Some(note) = outcome.needs_nixpkgs_bump.as_deref() {
+        parts.push(format!("Needs nixpkgs bump: {}", note.trim()));
+    }
+    if !outcome.urls_consulted.is_empty() {
+        parts.push(format!("References:\n{}", outcome.urls_consulted.join("\n")));
+    }
+    parts.join("\n\n")
+}
+
+fn log_ai_summary(package: &str, outcome: &ai::AiOutcome) {
+    info!("{package}: AI finished ({} turn(s), {} build(s))", outcome.turns, outcome.builds);
+    if !outcome.urls_consulted.is_empty() {
+        debug!("{package}: AI consulted: {}", outcome.urls_consulted.join(", "));
+    }
+}
+
+fn abandon_branch(root: &Path, main_branch: &str, branch: &str) -> Result<&'static str, String> {
+    git::checkout_branch(root, main_branch)?;
+    let _ = git::delete_branch(root, branch);
+    Ok(NO_CHANGES)
+}
+
+/// Commit-mode: branch off main, update in-place, build, commit (plus an optional
+/// second AI conventional commit on top), optionally push & PR.
 fn commit_update_one(
     root: &Path,
     main_branch: &str,
     package: &str,
     a: &Args,
+    ai_cfg: Option<&ai::AiConfig>,
 ) -> Result<&'static str, String> {
     git::checkout_branch(root, main_branch)?;
     let branch = format!("{}{package}", a.branch_prefix);
@@ -167,29 +303,186 @@ fn commit_update_one(
     git::create_branch(root, &branch)?;
 
     let before = nix::package_info(root, package)?;
-    run_update_script(root, package, &before)?;
+    let update_res = run_update_script(root, package, &before, ai_cfg.is_some());
 
-    let changed_paths = git::changed_paths(root)?;
-    if changed_paths.is_empty() {
-        git::checkout_branch(root, main_branch)?;
-        let _ = git::delete_branch(root, &branch);
-        return Ok(NO_CHANGES);
+    let mut after: nix::PackageInfo;
+    let mut verify: VerifyResult;
+    let mut ai_outcome: Option<ai::AiOutcome> = None;
+    let mut ai_edited = false;
+    let mut cached_pr_body: Option<String> = None;
+
+    match update_res {
+        Ok(()) => {
+            let changed_paths = git::changed_paths(root)?;
+            if changed_paths.is_empty() {
+                return abandon_branch(root, main_branch, &branch);
+            }
+            after = updated_info(root, package, &before)?;
+            let bump_title = pr_title(package, &before, &after);
+            if crate::verbose() {
+                git::print_diff_stat(root)?;
+            }
+
+            let scope = match ai_cfg {
+                Some(_) => Some(ai::discover_scope(
+                    root,
+                    package,
+                    after.file.as_deref().or(before.file.as_deref()),
+                )?),
+                None => None,
+            };
+            let checks = scope.as_ref().map_or(&[][..], |s| s.related_checks.as_slice());
+            verify = verify_package(root, package, a, checks, true)?;
+
+            let need_ai = match ai_cfg.map(|c| c.mode) {
+                Some(ai::AiMode::Always) => true,
+                Some(ai::AiMode::OnFailure) => verify.failed(),
+                None => false,
+            };
+
+            if need_ai
+                && let Some(cfg) = ai_cfg
+                && !cfg.force
+                && remote_branch_covers_bump(root, main_branch, &branch, &bump_title)
+            {
+                info!(
+                    "{package}: remote branch `{branch}` already covers `{bump_title}`; \
+                     skipping AI (pass --ai-force to re-run)"
+                );
+                return abandon_branch(root, main_branch, &branch);
+            }
+
+            // Commit 1: Bumpkin's deterministic version/hash bump. When AI will
+            // not run, compute the full PR body once and reuse it for the PR.
+            let commit1_body = if need_ai {
+                format!("Update `{package}` from `{}` to `{}`.", shown(&before.version), shown(&after.version))
+            } else {
+                let body = pr_body(
+                    root,
+                    package,
+                    &before,
+                    &after,
+                    verify.build_ok,
+                    &verify.build_log,
+                    &PrExtras { ai: None, check_results: &verify.check_results },
+                );
+                cached_pr_body = Some(body.clone());
+                body
+            };
+            commit(root, &changed_paths, &bump_title, &commit1_body, a)?;
+
+            if need_ai
+                && let (Some(cfg), Some(scope)) = (ai_cfg, scope.as_ref())
+            {
+                let bump_diff = git::head_diff_text(root).unwrap_or_default();
+                let phase = post_bump_ai_phase(&verify, bump_diff);
+                info!("{package}: running AI ({})...", cfg.model);
+                match ai::run_session(cfg, root, package, &before, Some(&after), scope, phase) {
+                    Ok(outcome) => {
+                        log_ai_summary(package, &outcome);
+                        let ai_paths = git::changed_paths(root)?;
+                        if !ai_paths.is_empty() {
+                            if let Err(err) = scope.verify_changed_paths(&ai_paths) {
+                                let _ = git::discard_uncommitted(root);
+                                return Err(err);
+                            }
+                            after = updated_info(root, package, &before)?;
+                            if crate::verbose() {
+                                git::print_diff_stat(root)?;
+                            }
+                            verify = verify_package(root, package, a, &scope.related_checks, true)?;
+                            // Commit 2: AI modifications on top in nix-flavoured conventional commits.
+                            let ai_title = ai::normalize_commit_title(
+                                outcome.commit_title.as_deref(),
+                                package,
+                                shown(&after.version),
+                            );
+                            commit(root, &ai_paths, &ai_title, &ai_commit_body(&outcome), a)?;
+                            ai_edited = true;
+                        }
+                        ai_outcome = Some(outcome);
+                    }
+                    Err(err) => {
+                        warn!("{package}: AI session failed: {err}");
+                        let _ = git::discard_uncommitted(root);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let Some(cfg) = ai_cfg else {
+                return Err(err);
+            };
+            if !cfg.force
+                && remote_branch_covers_from_version(root, main_branch, &branch, package, &before.version)
+            {
+                info!(
+                    "{package}: remote branch `{branch}` already covers an update from `{}`; \
+                     skipping AI (pass --ai-force to re-run)",
+                    shown(&before.version)
+                );
+                return abandon_branch(root, main_branch, &branch);
+            }
+
+            let scope = ai::discover_scope(root, package, before.file.as_deref())?;
+            let partial_diff = git::diff_text(root).unwrap_or_default();
+            info!("{package}: deterministic updater failed; running AI ({})...", cfg.model);
+            let outcome = ai::run_session(
+                cfg,
+                root,
+                package,
+                &before,
+                None,
+                &scope,
+                ai::AiPhase::RepairUpdate { error: err, diff: partial_diff },
+            )?;
+            log_ai_summary(package, &outcome);
+
+            let ai_paths = git::changed_paths(root)?;
+            if ai_paths.is_empty() {
+                if let Some(note) = outcome.needs_nixpkgs_bump.as_deref() {
+                    warn!("{package}: needs nixpkgs bump: {note}");
+                }
+                return abandon_branch(root, main_branch, &branch);
+            }
+            if let Err(scope_err) = scope.verify_changed_paths(&ai_paths) {
+                let _ = git::discard_uncommitted(root);
+                return Err(scope_err);
+            }
+            after = updated_info(root, package, &before)?;
+            if crate::verbose() {
+                git::print_diff_stat(root)?;
+            }
+            verify = verify_package(root, package, a, &scope.related_checks, true)?;
+            ai_outcome = Some(outcome);
+            let title = pr_title(package, &before, &after);
+            let body = pr_body(
+                root,
+                package,
+                &before,
+                &after,
+                verify.build_ok,
+                &verify.build_log,
+                &PrExtras { ai: ai_outcome.as_ref(), check_results: &verify.check_results },
+            );
+            commit(root, &ai_paths, &title, &body, a)?;
+            cached_pr_body = Some(body);
+            ai_edited = true;
+        }
     }
-    let after = updated_info(root, package, &before)?;
+
     let title = pr_title(package, &before, &after);
-    if crate::verbose() {
-        git::print_diff_stat(root)?;
-    }
-
-    let (build_ok, build_log) = if skip_build(a, package) {
-        info!("{package}: build skipped (no-build)");
-        (None, String::new())
-    } else {
-        let (ok, log) = nix::build_package_with_log(root, package)?;
-        (Some(ok), log)
-    };
-    let body = pr_body(root, package, &before, &after, build_ok, &build_log);
-    commit(root, &changed_paths, &title, &body, a)?;
+    let body = cached_pr_body.unwrap_or_else(|| {
+        pr_body(
+            root,
+            package,
+            &before,
+            &after,
+            verify.build_ok,
+            &verify.build_log,
+            &PrExtras { ai: ai_outcome.as_ref(), check_results: &verify.check_results },
+        )
+    });
 
     // Skip the force-push when the remote branch already has this exact
     // content, so an open PR is not churned on every run.
@@ -210,9 +503,13 @@ fn commit_update_one(
             Ok(url) => {
                 info!("{package}: PR created: {url}");
                 if a.merge {
-                    match forge.and_then(|forge| forge.merge_pr(&url)) {
-                        Ok(()) => info!("{package}: PR merged or scheduled to merge"),
-                        Err(err) => warn!("{package}: PR merge failed: {err}"),
+                    if ai_edited {
+                        info!("{package}: skipping --merge because AI modified files");
+                    } else {
+                        match forge.and_then(|forge| forge.merge_pr(&url)) {
+                            Ok(()) => info!("{package}: PR merged or scheduled to merge"),
+                            Err(err) => warn!("{package}: PR merge failed: {err}"),
+                        }
                     }
                 }
             }
@@ -233,59 +530,171 @@ fn commit_update_one(
     } else {
         info!("{package}: committed on branch {branch}");
     }
-    Ok(if build_ok == Some(false) { BUILD_FAILED } else { BUILD_OK })
+    Ok(verify.outcome_label())
+}
+
+struct DirUpdate {
+    before: nix::PackageInfo,
+    after: nix::PackageInfo,
+    verify: VerifyResult,
+    ai_outcome: Option<ai::AiOutcome>,
+    ai_edited: bool,
+}
+
+/// Shared non-commit update + optional AI repair/audit pipeline (used by both
+/// dry-run worktrees and single-package in-place updates).
+fn update_in_dir(
+    root: &Path,
+    package: &str,
+    a: &Args,
+    ai_cfg: Option<&ai::AiConfig>,
+) -> Result<Option<DirUpdate>, String> {
+    let before = nix::package_info(root, package)?;
+    match run_update_script(root, package, &before, ai_cfg.is_some()) {
+        Ok(()) => {
+            if git::clean(root)? {
+                return Ok(None);
+            }
+            let mut after = updated_info(root, package, &before)?;
+            let scope = match ai_cfg {
+                Some(_) => Some(ai::discover_scope(
+                    root,
+                    package,
+                    after.file.as_deref().or(before.file.as_deref()),
+                )?),
+                None => None,
+            };
+            let checks = scope.as_ref().map_or(&[][..], |s| s.related_checks.as_slice());
+            let mut verify = verify_package(root, package, a, checks, ai_cfg.is_some())?;
+            let mut ai_outcome = None;
+            let mut ai_edited = false;
+
+            if let (Some(cfg), Some(scope)) = (ai_cfg, scope.as_ref())
+                && (cfg.mode == ai::AiMode::Always || verify.failed())
+            {
+                let before_ai = worktree_snapshot(root)?;
+                info!("{package}: running AI ({})...", cfg.model);
+                let phase = post_bump_ai_phase(&verify, before_ai.1.clone());
+                let outcome =
+                    ai::run_session(cfg, root, package, &before, Some(&after), scope, phase)?;
+                log_ai_summary(package, &outcome);
+                if let Some(note) = outcome.needs_nixpkgs_bump.as_deref() {
+                    warn!("{package}: needs nixpkgs bump: {note}");
+                }
+                let after_ai = worktree_snapshot(root)?;
+                scope.verify_changed_paths(&after_ai.0)?;
+                ai_edited = after_ai != before_ai;
+                if ai_edited {
+                    after = updated_info(root, package, &before)?;
+                    verify = verify_package(root, package, a, &scope.related_checks, true)?;
+                }
+                ai_outcome = Some(outcome);
+            }
+            Ok(Some(DirUpdate { before, after, verify, ai_outcome, ai_edited }))
+        }
+        Err(err) => {
+            let Some(cfg) = ai_cfg else {
+                return Err(err);
+            };
+            let scope = ai::discover_scope(root, package, before.file.as_deref())?;
+            let partial_diff = git::diff_text(root).unwrap_or_default();
+            info!("{package}: deterministic updater failed; running AI ({})...", cfg.model);
+            let outcome = ai::run_session(
+                cfg,
+                root,
+                package,
+                &before,
+                None,
+                &scope,
+                ai::AiPhase::RepairUpdate { error: err, diff: partial_diff },
+            )?;
+            log_ai_summary(package, &outcome);
+            let changed = git::changed_paths(root)?;
+            if changed.is_empty() {
+                if let Some(note) = outcome.needs_nixpkgs_bump.as_deref() {
+                    warn!("{package}: needs nixpkgs bump: {note}");
+                }
+                return Ok(None);
+            }
+            scope.verify_changed_paths(&changed)?;
+            let after = updated_info(root, package, &before)?;
+            let verify = verify_package(root, package, a, &scope.related_checks, true)?;
+            Ok(Some(DirUpdate {
+                before,
+                after,
+                verify,
+                ai_outcome: Some(outcome),
+                ai_edited: true,
+            }))
+        }
+    }
 }
 
 /// Update and build in a temp worktree, leaving the checkout untouched.
-fn worktree_update_one(root: &Path, package: &str) -> Result<&'static str, String> {
+fn worktree_update_one(
+    root: &Path,
+    package: &str,
+    a: &Args,
+    ai_cfg: Option<&ai::AiConfig>,
+) -> Result<&'static str, String> {
     let worktree = TempWorktree::create(root)?;
-    let info = nix::package_info(worktree.path(), package)?;
-    run_update_script(worktree.path(), package, &info)?;
-    if git::clean(worktree.path())? {
+    let wt = worktree.path();
+    let Some(res) = update_in_dir(wt, package, a, ai_cfg)? else {
         return Ok(NO_CHANGES);
-    }
+    };
     // git writes the diff straight to stdout, so gate it on the log level.
     if crate::verbose() {
-        git::print_diff_stat(worktree.path())?;
-        git::print_diff(worktree.path())?;
+        git::print_diff_stat(wt)?;
+        git::print_diff(wt)?;
     }
-    let built = nix::build_package(worktree.path(), package)?;
-    Ok(if built { BUILD_OK } else { BUILD_FAILED })
+    Ok(res.verify.outcome_label())
 }
 
 /// Single package: with `--commit` the per-package branch flow (same as batch
 /// mode); without it, update in place and print the PR text.
-pub fn update_package(root: &Path, package: &str, a: &Args) -> Result<(), String> {
+pub fn update_package(
+    root: &Path,
+    package: &str,
+    a: &Args,
+    ai_cfg: Option<&ai::AiConfig>,
+) -> Result<(), String> {
     ensure_clean(root)?;
 
     if a.commit {
         let main_branch = git::current_branch(root)?;
         ensure_on_branch(&main_branch)?;
-        let result = commit_update_one(root, &main_branch, package, a);
+        let result = commit_update_one(root, &main_branch, package, a, ai_cfg);
         let _ = git::checkout_branch(root, &main_branch);
         log_outcome(package, result?);
         return Ok(());
     }
 
-    let before = nix::package_info(root, package)?;
-    run_update_script(root, package, &before)?;
-    if git::clean(root)? {
+    let Some(res) = update_in_dir(root, package, a, ai_cfg)? else {
         info!("{package}: {NO_CHANGES}");
         return Ok(());
+    };
+    info!("--- suggested PR title ---\n{}", pr_title(package, &res.before, &res.after));
+    if res.ai_edited && let Some(outcome) = res.ai_outcome.as_ref() {
+        info!(
+            "--- suggested AI commit title ---\n{}",
+            ai::normalize_commit_title(outcome.commit_title.as_deref(), package, shown(&res.after.version))
+        );
     }
-    let after = updated_info(root, package, &before)?;
-    info!("--- suggested PR title ---\n{}", pr_title(package, &before, &after));
     git::print_diff_stat(root)?;
 
-    let build_ok = if skip_build(a, package) {
-        info!("--- build skipped (no-build) ---");
-        None
-    } else if nix::build_package(root, package)? {
-        Some(true)
-    } else {
-        return Err("build failed; leaving changes in working tree".to_string());
-    };
-    info!("--- suggested PR body ---\n{}", pr_body(root, package, &before, &after, build_ok, ""));
+    let body = pr_body(
+        root,
+        package,
+        &res.before,
+        &res.after,
+        res.verify.build_ok,
+        &res.verify.build_log,
+        &PrExtras { ai: res.ai_outcome.as_ref(), check_results: &res.verify.check_results },
+    );
+    info!("--- suggested PR body ---\n{body}");
+    if res.verify.failed() {
+        return Err("build/checks failed; leaving changes in working tree".to_string());
+    }
     info!("Changes left in the working tree. Re-run with --commit for a commit on a branch.");
     Ok(())
 }
@@ -347,7 +756,12 @@ fn update_script_status(command: &mut Command, timeout: Duration) -> io::Result<
 }
 
 /// Run the package's updateScript, or the native updater when it has none.
-fn run_update_script(root: &Path, package: &str, info: &nix::PackageInfo) -> Result<(), String> {
+fn run_update_script(
+    root: &Path,
+    package: &str,
+    info: &nix::PackageInfo,
+    capture_output: bool,
+) -> Result<(), String> {
     debug!("{package}: trying updateScript...");
     match nix::build_update_script(root, package) {
         Ok(script_out) => {
@@ -365,15 +779,51 @@ fn run_update_script(root: &Path, package: &str, info: &nix::PackageInfo) -> Res
             command
                 .current_dir(root)
                 .envs(env.into_iter().filter(|(_, value)| !value.is_empty()));
-            let status = update_script_status(&mut command, Duration::from_secs(30 * 60))
-                .map_err(|e| format!("run {}: {e}", script.display()))?;
+
+            let capture_path = if capture_output {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = env::temp_dir()
+                    .join(format!("bumpkin-upscript-{}-{stamp}.log", std::process::id()));
+                let file = fs::File::create(&path)
+                    .map_err(|e| format!("create updateScript log {}: {e}", path.display()))?;
+                let file_err = file
+                    .try_clone()
+                    .map_err(|e| format!("clone updateScript log handle: {e}"))?;
+                command.stdout(Stdio::from(file)).stderr(Stdio::from(file_err));
+                Some(path)
+            } else {
+                None
+            };
+
+            let status_res = update_script_status(&mut command, Duration::from_secs(30 * 60));
+            let captured = capture_path
+                .as_ref()
+                .map(|p| {
+                    let text = fs::read_to_string(p).unwrap_or_default();
+                    let _ = fs::remove_file(p);
+                    text
+                })
+                .unwrap_or_default();
+            if crate::verbose() && !captured.is_empty() {
+                eprint!("{captured}");
+            }
+
+            let status = status_res.map_err(|e| format!("run {}: {e}", script.display()))?;
             // No native fallback here: a broken updateScript should surface,
             // not be papered over by a different update path.
             if status.success() {
                 Ok(())
-            } else {
+            } else if captured.trim().is_empty() {
                 Err(format!(
                     "updateScript {} exited with {status}; native updater not attempted",
+                    script.display()
+                ))
+            } else {
+                Err(format!(
+                    "updateScript {} exited with {status}; native updater not attempted\n{captured}",
                     script.display()
                 ))
             }
@@ -958,6 +1408,12 @@ fn pr_title(package: &str, before: &nix::PackageInfo, after: &nix::PackageInfo) 
     format!("feat({package}): {} -> {}", shown(&before.version), shown(&after.version))
 }
 
+#[derive(Default)]
+struct PrExtras<'a> {
+    ai: Option<&'a ai::AiOutcome>,
+    check_results: &'a [(String, bool, String)],
+}
+
 /// `build_ok` is `None` when the build was skipped (no-build list).
 fn pr_body(
     root: &Path,
@@ -966,6 +1422,51 @@ fn pr_body(
     after: &nix::PackageInfo,
     build_ok: Option<bool>,
     build_log: &str,
+    extras: &PrExtras<'_>,
+) -> String {
+    let version_check_cmd = if build_ok == Some(true) {
+        nix::version_check(root, package)
+    } else {
+        None
+    };
+    let rebuilds = nix::dependents(root, package);
+    let nixpkgs_rev = nix::nixpkgs_rev(root);
+    let compare = compare_url(after, &before.version).unwrap_or_default();
+    let old_out = Path::new(&before.out_path);
+    let closure_diff = if build_ok == Some(true) && old_out.is_absolute() && old_out.exists() {
+        nix::closure_diff(&before.out_path, &after.out_path)
+    } else {
+        String::new()
+    };
+
+    format_pr_body(
+        package,
+        before,
+        after,
+        build_ok,
+        build_log,
+        extras,
+        version_check_cmd.as_deref(),
+        &compare,
+        &rebuilds,
+        nixpkgs_rev,
+        &closure_diff,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_pr_body(
+    package: &str,
+    before: &nix::PackageInfo,
+    after: &nix::PackageInfo,
+    build_ok: Option<bool>,
+    build_log: &str,
+    extras: &PrExtras<'_>,
+    version_check_cmd: Option<&str>,
+    compare: &str,
+    rebuilds: &[String],
+    nixpkgs_rev: &str,
+    closure_diff: &str,
 ) -> String {
     let os = if env::consts::OS == "macos" { "darwin" } else { env::consts::OS };
     let (check, note) = match build_ok {
@@ -974,31 +1475,75 @@ fn pr_body(
         None => (" ", " skipped ⏩ (in no-build list)"),
     };
     let (old, new) = (shown(&before.version), shown(&after.version));
-    let mut body = format!(
-        "Update `{package}` from `{old}` to `{new}`.\n\n\
-         **Built on platform:**\n\n- [{check}] `{}-{os}`{note}\n\n",
-        env::consts::ARCH
-    );
-    if build_ok == Some(true) {
-        body.push_str(&match nix::version_check(root, package) {
-            Some(command) => format!("- [x] `{command}` prints `{new}`\n\n"),
-            None => "- [ ] no binary printed the version (`--version`, `-V`, `--help`)\n\n".into(),
-        });
-    }
 
-    let code = |text: &str| if text.is_empty() { String::new() } else { format!("`{text}`") };
-    let rebuilds: Vec<String> = nix::dependents(root, package).iter().map(|n| code(n)).collect();
-    for (label, value) in [
-        ("Changes", compare_url(after, &before.version).unwrap_or_default()),
-        ("Changelog", after.changelog.clone()),
-        ("Homepage", after.homepage.clone()),
-        ("Also rebuilds", rebuilds.join(", ")),
-        ("nixpkgs", code(nix::nixpkgs_rev(root))),
-    ] {
-        if !value.is_empty() {
-            body.push_str(&format!("**{label}:** {value}\n\n"));
+    let mut body = format!("Update `{package}` from `{old}` to `{new}`.");
+    if let Some(ai) = extras.ai {
+        if let Some(desc) = ai.pr_description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body.push('\n');
+            body.push_str(desc);
+        }
+        if let Some(bump_note) = ai.needs_nixpkgs_bump.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body.push_str(&format!("\n\n> **Note:** Updating `nixpkgs` is required: {bump_note}"));
         }
     }
+    body.push_str("\n\n");
+
+    let mut verifications: Vec<String> = Vec::new();
+    if build_ok == Some(true) {
+        verifications.push(match version_check_cmd {
+            Some(command) => format!("- [x] `{command}` prints `{new}`"),
+            None => "- [ ] no binary printed the version (`--version`, `-V`, `--help`)".to_string(),
+        });
+    }
+    for (name, ok, _) in extras.check_results {
+        let mark = if *ok { "x" } else { " " };
+        let status = if *ok { "passed" } else { "failed" };
+        verifications.push(format!("- [{mark}] `{name}` {status}"));
+    }
+    if let Some(ai) = extras.ai {
+        for item in &ai.verifications {
+            let trimmed = item
+                .trim()
+                .strip_prefix("- [x] ")
+                .or_else(|| item.trim().strip_prefix("- [ ] "))
+                .or_else(|| item.trim().strip_prefix("- "))
+                .unwrap_or(item.trim());
+            if !trimmed.is_empty() {
+                verifications.push(format!("- [x] {trimmed}"));
+            }
+        }
+    }
+    if !verifications.is_empty() {
+        body.push_str(&verifications.join("\n"));
+        body.push_str("\n\n");
+    }
+
+    body.push_str(&format!(
+        "## **Built on platform:**\n\n- [{check}] `{}-{os}`{note}\n\n",
+        env::consts::ARCH
+    ));
+
+    let code = |text: &str| if text.is_empty() { String::new() } else { format!("`{text}`") };
+    let rebuild_list: Vec<String> = rebuilds.iter().map(|n| code(n)).collect();
+    let link_lines: Vec<String> = [
+        ("Changes", compare.to_string()),
+        ("Changelog", after.changelog.clone()),
+        ("Homepage", after.homepage.clone()),
+        ("Also rebuilds", rebuild_list.join(", ")),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(label, value)| format!("**{label}:** {value}"))
+    .collect();
+    if !link_lines.is_empty() {
+        body.push_str(&link_lines.join("\n"));
+        body.push_str("\n\n");
+    }
+
+    if !nixpkgs_rev.is_empty() {
+        body.push_str(&format!("**nixpkgs:** `{nixpkgs_rev}`\n\n"));
+    }
+
     body.push_str("Generated by [bumpkin](https://github.com/74k1/bumpkin).");
 
     let mut details = |summary: &str, text: &str| {
@@ -1008,14 +1553,21 @@ fn pr_body(
             ));
         }
     };
-    // Only when the pre-update build is still in the store; never built for this.
-    let old_out = Path::new(&before.out_path);
-    if build_ok == Some(true) && old_out.is_absolute() && old_out.exists() {
-        details("Closure diff", &nix::closure_diff(&before.out_path, &after.out_path));
+    if !closure_diff.is_empty() {
+        details("Closure diff", closure_diff);
     }
     if build_ok == Some(false) {
         let lines: Vec<&str> = build_log.lines().collect();
         details("Build log (last 20 lines)", &lines[lines.len().saturating_sub(20)..].join("\n"));
+    }
+    for (name, ok, log) in extras.check_results {
+        if !*ok {
+            let lines: Vec<&str> = log.lines().collect();
+            details(
+                &format!("Check `{name}` log (last 20 lines)"),
+                &lines[lines.len().saturating_sub(20)..].join("\n"),
+            );
+        }
     }
     body
 }
@@ -1451,5 +2003,58 @@ stdenv.mkDerivation {
         assert!(version_gt("1.2.1", "1.2"));
         assert_eq!(parse_version("1.2.3"), Some(vec![1, 2, 3]));
         assert_eq!(parse_version("1.2-beta"), None);
+    }
+
+    #[test]
+    fn pr_body_formats_template_with_ai_notes_and_verifications() {
+        let before = nix::PackageInfo { version: "0.22.0".into(), ..Default::default() };
+        let after = nix::PackageInfo {
+            version: "0.22.1".into(),
+            changelog: "https://example.com/releases/tag/v0.22.1".into(),
+            homepage: "https://example.com/example".into(),
+            ..Default::default()
+        };
+        let ai_outcome = ai::AiOutcome {
+            pr_description: Some(
+                "Update `nixosModules/example` to match new [config options](https://example.com/config)\n\n\
+                 BREAKING: option `services.example.old` replaced with `services.example.new`."
+                    .into(),
+            ),
+            verifications: vec!["`version_string` in nixosModules/example shows `0.22.1`".into()],
+            needs_nixpkgs_bump: Some("upstream requires Go 1.28".into()),
+            ..Default::default()
+        };
+        let checks = vec![("module-nixos-services-example-basic".into(), true, String::new())];
+        let body = format_pr_body(
+            "example",
+            &before,
+            &after,
+            Some(true),
+            "",
+            &PrExtras { ai: Some(&ai_outcome), check_results: &checks },
+            Some("example --version"),
+            "https://example.com/compare/v0.22.0...v0.22.1",
+            &[],
+            "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
+            "",
+        );
+
+        assert!(body.starts_with(
+            "Update `example` from `0.22.0` to `0.22.1`.\n\
+             Update `nixosModules/example` to match new [config options](https://example.com/config)\n\n\
+             BREAKING: option `services.example.old` replaced with `services.example.new`.\n\n\
+             > **Note:** Updating `nixpkgs` is required: upstream requires Go 1.28\n\n\
+             - [x] `example --version` prints `0.22.1`\n\
+             - [x] `module-nixos-services-example-basic` passed\n\
+             - [x] `version_string` in nixosModules/example shows `0.22.1`\n\n\
+             ## **Built on platform:**\n\n"
+        ));
+        assert!(body.contains(
+            "**Changes:** https://example.com/compare/v0.22.0...v0.22.1\n\
+             **Changelog:** https://example.com/releases/tag/v0.22.1\n\
+             **Homepage:** https://example.com/example\n\n\
+             **nixpkgs:** `c555305170f8bdcc9d420912c04cdf3d6d61d08c`\n\n\
+             Generated by [bumpkin](https://github.com/74k1/bumpkin)."
+        ));
     }
 }

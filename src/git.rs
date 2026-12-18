@@ -50,6 +50,22 @@ pub fn print_diff_stat(root: &Path) -> Result<(), String> {
     run(root, &["diff", "--stat", "--color=always"])
 }
 
+/// Uncommitted diff of tracked files relative to HEAD.
+pub fn diff_text(root: &Path) -> Result<String, String> {
+    output(root, &["diff", "HEAD"])
+}
+
+/// Unified diff introduced by the HEAD commit.
+pub fn head_diff_text(root: &Path) -> Result<String, String> {
+    output(root, &["show", "--format=", "HEAD"])
+}
+
+/// Discard uncommitted edits and untracked files on the current branch.
+pub fn discard_uncommitted(root: &Path) -> Result<(), String> {
+    run(root, &["checkout", "--", "."])?;
+    run(root, &["clean", "-fdq"])
+}
+
 /// Commit `paths`. `config` entries are passed as one-off `git -c key=value`,
 /// so signing settings never end up in the repository's config.
 pub fn commit_paths(
@@ -116,4 +132,12 @@ pub fn remote_url(root: &Path) -> Result<String, String> {
 /// Whether `origin/<branch>` (as of the last fetch) already has the same tree.
 pub fn matches_remote(root: &Path, branch: &str) -> bool {
     output(root, &["diff", "--quiet", &format!("origin/{branch}"), branch]).is_ok()
+}
+
+/// Commit subjects on `origin/<branch>` that are not in `base` (empty when the
+/// remote branch does not exist).
+pub fn remote_branch_subjects(root: &Path, base: &str, branch: &str) -> Vec<String> {
+    output(root, &["log", "--format=%s", &format!("{base}..origin/{branch}")])
+        .map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
 }

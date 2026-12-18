@@ -94,7 +94,12 @@ let
             ++ lib.optional (if ps.pr != null then ps.pr else cfg.actions.pr) "--pr"
             ++ lib.optional ps.merge "--merge"
             ++ lib.optionals (ps.noBuild != []) [ "--no-build" (lib.concatStringsSep "," ps.noBuild) ]
-            ++ lib.optionals (cfg.skip != []) [ "--skip" (lib.concatStringsSep "," cfg.skip) ];
+            ++ lib.optionals (cfg.skip != []) [ "--skip" (lib.concatStringsSep "," cfg.skip) ]
+            ++ lib.optionals cfg.ai.enable (
+              [ "--ai" cfg.ai.mode "--ai-api" cfg.ai.api "--ai-max-turns" (toString cfg.ai.maxTurns) ]
+              ++ lib.optionals (cfg.ai.apiUrl != null) [ "--ai-api-url" cfg.ai.apiUrl ]
+              ++ lib.optionals (cfg.ai.model != null) [ "--ai-model" cfg.ai.model ]
+            );
           in ''
             CHECKOUT_PATH=${lib.escapeShellArg checkout}
             CLONE_URL=${lib.escapeShellArg (cloneUrl ps.repo)}
@@ -153,6 +158,16 @@ let
         ${lib.optionalString (cfg.forgeTokenFile != null) ''
         if [ -f ${cfg.forgeTokenFile} ]; then
           export GITHUB_TOKEN="$(cat ${cfg.forgeTokenFile})"
+        fi''}
+
+        ${lib.optionalString (cfg.ai.enable && cfg.ai.apiKeyFile != null) ''
+        if [ -f ${cfg.ai.apiKeyFile} ]; then
+          export AI_API_KEY="$(cat ${cfg.ai.apiKeyFile})"
+        fi''}
+
+        ${lib.optionalString (cfg.ai.enable && cfg.ai.braveApiKeyFile != null) ''
+        if [ -f ${cfg.ai.braveApiKeyFile} ]; then
+          export BRAVE_API_KEY="$(cat ${cfg.ai.braveApiKeyFile})"
         fi''}
 
         ${lib.optionalString (cfg.gpgKeyFile != null) ''
@@ -258,6 +273,66 @@ in
       push = mkEnableOption "push per-package branches to origin after committing";
 
       pr = mkEnableOption "create pull requests for each pushed branch";
+    };
+
+    ai = {
+      enable = mkEnableOption "AI-assisted repair and audit loop for packages and modules";
+
+      mode = mkOption {
+        type = types.enum [ "on-failure" "always" ];
+        default = "on-failure";
+        description = ''
+          When to run the AI loop:
+          - `on-failure`: run only when an updateScript, native updater, build, or related check fails.
+          - `always`: also run a post-bump audit on green updates (eval warnings, dead workarounds,
+            runtime dependency changes, and related NixOS module/test/doc updates).
+        '';
+      };
+
+      api = mkOption {
+        type = types.enum [ "auto" "openai" "anthropic" ];
+        default = "auto";
+        description = ''
+          LLM API protocol:
+          - `auto`: infer from `apiUrl` or environment variables (defaults to OpenAI Chat Completions)
+          - `openai`: OpenAI Chat Completions (`/chat/completions`)
+          - `anthropic`: Anthropic Messages (`/messages`)
+        '';
+      };
+
+      apiUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://api.example.com/v1";
+        description = "Optional API base or full endpoint URL (defaults to the standard URL for the selected protocol).";
+      };
+
+      model = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "gpt-5";
+        description = "Model ID passed to the configured LLM API.";
+      };
+
+      maxTurns = mkOption {
+        type = types.ints.positive;
+        default = 20;
+        description = "Maximum AI tool turns per package.";
+      };
+
+      apiKeyFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/bumpkin-ai-api-key";
+        description = "Path to a file containing the API key read into `AI_API_KEY`.";
+      };
+
+      braveApiKeyFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/bumpkin-brave-api-key";
+        description = "Optional path to a file containing a Brave Search API key (`BRAVE_API_KEY`).";
+      };
     };
 
     forgeTokenFile = mkOption {
@@ -546,6 +621,10 @@ in
       {
         assertion = lib.all (ps: ps.merge -> (if ps.pr != null then ps.pr else cfg.actions.pr)) cfg.packageSets;
         message = "services.bumpkin.packageSets.*.merge requires PRs to be enabled for that packageSet.";
+      }
+      {
+        assertion = cfg.ai.enable -> cfg.ai.model != null;
+        message = "services.bumpkin.ai.enable requires services.bumpkin.ai.model to be set.";
       }
       (let
         paths = map (ps: if ps.path != null then ps.path else defaultPath ps) cfg.packageSets;

@@ -61,6 +61,15 @@
                       "github:74k1/tixpkgs"
                       { repo = "github:74k1/tixpkgs"; path = "/var/lib/bumpkin/override"; branchPrefix = "upkeep/"; }
                     ];
+                    ai = {
+                      enable = true;
+                      mode = "always";
+                      api = "anthropic";
+                      apiUrl = "https://api.example.com/v1";
+                      model = "example-model";
+                      apiKeyFile = "/run/secrets/bumpkin-ai-key";
+                      braveApiKeyFile = "/run/secrets/bumpkin-brave-key";
+                    };
                   };
                 }
               ];
@@ -71,6 +80,12 @@
             # Global default and per-packageSet override both reach the CLI.
             echo "$script" | grep -qF -- "--branch-prefix bumpkin/ "
             echo "$script" | grep -qF -- "--branch-prefix upkeep/ "
+            echo "$script" | grep -qF -- "--ai always"
+            echo "$script" | grep -qF -- "--ai-api anthropic"
+            echo "$script" | grep -qF -- "--ai-api-url https://api.example.com/v1"
+            echo "$script" | grep -qF -- "--ai-model example-model"
+            echo "$script" | grep -qF -- "export AI_API_KEY="
+            echo "$script" | grep -qF -- "export BRAVE_API_KEY="
             touch $out
           '';
         });

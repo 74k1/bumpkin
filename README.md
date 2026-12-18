@@ -61,9 +61,18 @@ bumpkin update --maintainer 74k1 --root $HOME/dev/tixpkgs --commit --no-build
 
 # Collect Nix store garbage after each package (store-wide: deletes every unrooted path)
 bumpkin update --maintainer 74k1 --root $HOME/dev/tixpkgs --commit --gc
+
+# Enable AI repair on failures (or `--ai=always` to also audit green bumps and related NixOS modules)
+# Works with any OpenAI-compatible Chat Completions or Anthropic Messages endpoint via env vars:
+AI_API_URL=https://api.example.com/v1 AI_MODEL=my-model AI_API_KEY=... BRAVE_API_KEY=... \
+  bumpkin update --package foo --root $HOME/dev/tixpkgs --ai=always
+
+# Or with standard provider env vars (auto-detects openai vs anthropic):
+ANTHROPIC_API_KEY=... AI_MODEL=claude-sonnet-4-5 bumpkin update --package foo --root $HOME/dev/tixpkgs --ai
+OPENAI_API_KEY=... AI_MODEL=gpt-5 bumpkin update --package foo --root $HOME/dev/tixpkgs --ai
 ```
 
-**Update priority:** package-owned `updateScript` → native updater.
+**Update priority:** package-owned `updateScript` → native updater → optional AI repair/audit (`--ai`).
 
 **updateScripts:** Nix builds a bare-path script (for example `./update.sh`) into a
 read-only file in the Nix store. A script that writes next to itself then fails. If the
@@ -100,7 +109,9 @@ other available systems are downloaded with `nix store prefetch-file`
 
 **Dependency hash refresh:** `cargoHash`, `vendorHash`, `npmDepsHash`, `yarnHash`, `pomHash`, `mvnHash`, `mixHash`, `nugetHash`, `dotnetHash`.
 
-**PR body:** version change, build status, a check whether a built binary prints the new version (`--version`, `-V`, `--help`, run inside the Nix sandbox), upstream compare link, `meta.changelog`, `meta.homepage`, other packages of the flake that are rebuilt by the change, the revision of the `nixpkgs` input, and a closure diff against the previous build when that is still in the store. An update that would lower a numeric version is refused.
+**AI repair & audit (`--ai`):** Optional minimal agent loop (no arbitrary shell commands) supporting OpenAI-compatible Chat Completions (`/chat/completions`) and Anthropic Messages (`/messages`) endpoints. Configure via CLI flags (`--ai-api`, `--ai-api-url`, `--ai-model`) or environment variables (`BUMPKIN_AI_API` / `AI_API`, `BUMPKIN_AI_API_URL` / `AI_API_URL` / `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`, `BUMPKIN_AI_MODEL` / `AI_MODEL`, `BUMPKIN_AI_API_KEY` / `AI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, plus optional Brave Search via `BUMPKIN_BRAVE_API_KEY` / `BRAVE_API_KEY`; loopback endpoints do not require an API key). Writes are confined to the target package and its related NixOS module/test directories (`flake.nix` and `flake.lock` are read-only; if `nixpkgs` needs bumping, AI notes it in the PR body instead). In `--commit` mode, Bumpkin commits its deterministic version/hash bump first and layers any AI edits as a second conventional commit on top; `--merge` is automatically skipped when AI modifies files.
+
+**PR body:** version change, optional AI notes / breaking notices / nixpkgs-bump callout, verification checkboxes (`--version` / `-V` / `--help` inside the Nix sandbox + flake checks), built platform, upstream compare link, `meta.changelog`, `meta.homepage`, other packages of the flake that are rebuilt by the change, the revision of the `nixpkgs` input, and a closure diff against the previous build when that is still in the store. An update that would lower a numeric version is refused.
 
 ## CI
 
@@ -189,6 +200,14 @@ Use `default` unless you need a custom bumpkin derivation:
 | `actions.signed` | bool | `false` | GPG/SSH sign commits |
 | `actions.push` | bool | `false` | Push branches to origin |
 | `actions.pr` | bool | `false` | Open pull requests |
+| `ai.enable` | bool | `false` | Enable AI repair/audit loop |
+| `ai.mode` | `"on-failure"` or `"always"` | `"on-failure"` | Run AI only on failures, or also audit green bumps and related NixOS modules |
+| `ai.api` | `"auto"`, `"openai"`, or `"anthropic"` | `"auto"` | LLM API protocol (`openai` = `/chat/completions`, `anthropic` = `/messages`) |
+| `ai.apiUrl` | null or str | `null` | API base or endpoint URL (null = standard default for the selected protocol) |
+| `ai.model` | null or str | `null` | Model ID |
+| `ai.maxTurns` | positive int | `20` | Max AI tool turns per package |
+| `ai.apiKeyFile` | null or str | `null` | Path to file containing `AI_API_KEY` |
+| `ai.braveApiKeyFile` | null or str | `null` | Optional path to file containing `BRAVE_API_KEY` for Brave Search |
 | `skip` | list of str | `[]` | Package attr names to skip entirely |
 | `gc` | bool | `false` | Run `nix store gc` after each package (store-wide: deletes every unrooted path) |
 | `forgeTokenFile` | null or str | `null` | Path to forge PAT file (GitHub, Gitea, Forgejo) |

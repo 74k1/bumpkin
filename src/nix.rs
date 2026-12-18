@@ -38,6 +38,8 @@ pub struct PackageInfo {
     pub src_hash: String,
     /// Download URL if `src` is a single file (flat hash), otherwise "".
     pub src_flat_url: String,
+    /// Store path of `src` (may or may not be realized on disk yet).
+    pub src_out_path: String,
 }
 
 /// The source of a package on one system.
@@ -145,6 +147,141 @@ pub fn build_package(root: &Path, package: &str) -> Result<bool, String> {
         .map_err(|e| format!("run nix build: {e}"))
 }
 
+/// Host Nix system string (`x86_64-linux`, ...), evaluated once per process.
+pub fn current_system() -> Result<&'static str, String> {
+    static SYS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    match SYS.get_or_init(|| eval("builtins.currentSystem").map(|s| s.trim().to_string())) {
+        Ok(s) => Ok(s.as_str()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// Whether Nix builds run inside the Nix sandbox (`true` or `relaxed`).
+pub fn sandbox_enabled() -> bool {
+    let Ok(out) = nix_cmd().args(["config", "show", "sandbox"]).output() else {
+        return false;
+    };
+    matches!(String::from_utf8_lossy(&out.stdout).trim(), "true" | "relaxed")
+}
+
+/// Build a flake check (`checks.<currentSystem>.<check>`) and capture its output.
+pub fn build_check_with_log(root: &Path, check: &str) -> Result<(bool, String), String> {
+    let system = current_system()?;
+    let target = format!("path:{}#checks.{system}.{check}", root.display());
+    let out = nix_cmd()
+        .args(["build", "--no-link", &target])
+        .output()
+        .map_err(|e| format!("run nix build check {check}: {e}"))?;
+    let log = [out.stdout, out.stderr].concat();
+    Ok((out.status.success(), String::from_utf8_lossy(&log).into_owned()))
+}
+
+/// Flake checks (`checks.<currentSystem>.*`) related to `package` (or any
+/// matched module name in `extra_tokens`). For small check sets (`<= 6`), also
+/// resolves via `referrers-closure` so checks with arbitrary names are caught
+/// without evaluating dozens of VM tests on large repos.
+pub fn related_checks(root: &Path, package: &str, extra_tokens: &[String]) -> Vec<String> {
+    let Ok(flake) = flake_ref(root) else {
+        return Vec::new();
+    };
+    let names_expr = format!(
+        r#"let flake = builtins.getFlake "{flake}"; in builtins.concatStringsSep "\n" (builtins.attrNames (flake.checks.${{builtins.currentSystem}} or {{}}))"#
+    );
+    let Ok(stdout) = eval(&names_expr) else {
+        return Vec::new();
+    };
+    let all_checks: Vec<String> =
+        stdout.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    if all_checks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched: Vec<String> = all_checks
+        .iter()
+        .filter(|check| {
+            check_name_matches(check, package)
+                || extra_tokens.iter().any(|tok| check_name_matches(check, tok))
+        })
+        .cloned()
+        .collect();
+
+    if all_checks.len() <= 6
+        && let Ok(drvs) = eval(&check_drv_paths_expr(&flake, package))
+    {
+        let mut lines = drvs.lines();
+        if let Some(target_drv) = lines.next().filter(|s| !s.is_empty()) {
+            let closure = Command::new("nix-store")
+                .args(["--query", "--referrers-closure", target_drv])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            for line in lines {
+                if let Some((name, drv)) = line.split_once('\t')
+                    && closure.lines().any(|c| c == drv)
+                    && !matched.iter().any(|m| m == name)
+                {
+                    matched.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    matched.sort();
+    matched.dedup();
+    matched
+}
+
+fn check_drv_paths_expr(flake_ref: &str, package: &str) -> String {
+    format!(
+        r#"
+let
+  flake = builtins.getFlake "{flake_ref}";
+  {PRELUDE}
+  checks = flake.checks.${{system}} or {{}};
+  pkg = flakePackages."{package}" or legacyPackages."{package}" or null;
+  pkgDrv = let r = builtins.tryEval (if pkg == null then "" else pkg.drvPath); in if r.success then r.value else "";
+  line = name:
+    let r = builtins.tryEval checks.${{name}}.drvPath;
+    in if r.success then name + "\t" + r.value else "";
+in builtins.concatStringsSep "\n" ([ pkgDrv ] ++ map line (builtins.attrNames checks))
+"#,
+        package = escape_nix_string(package)
+    )
+}
+
+/// Match a flake check name against a package/module token without matching
+/// longer hyphenated sibling names (e.g. `figcraft` must not match
+/// `module-nixos-services-figcraft-server-basic`).
+fn check_name_matches(check: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if check == token {
+        return true;
+    }
+    for sep in ['-', '_'] {
+        if check.ends_with(&format!("{sep}{token}")) {
+            return true;
+        }
+        if let Some(rest) = check.strip_prefix(&format!("{token}{sep}"))
+            && !rest.is_empty()
+            && !rest.contains('-')
+            && !rest.contains('_')
+        {
+            return true;
+        }
+        let needle = format!("{sep}{token}{sep}");
+        if let Some((_, rest)) = check.rsplit_once(&needle)
+            && !rest.is_empty()
+            && !rest.contains('-')
+            && !rest.contains('_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Build and capture the full output (hash mismatches, PR body diagnostics).
 pub fn build_package_with_log(root: &Path, package: &str) -> Result<(bool, String), String> {
     let out = nix_cmd()
@@ -194,6 +331,7 @@ pub fn package_info(root: &Path, package: &str) -> Result<PackageInfo, String> {
             "url" if !value.is_empty() => info.urls.push(value.to_string()),
             "srcHash" => info.src_hash = value.to_string(),
             "srcFlatUrl" => info.src_flat_url = value.to_string(),
+            "srcOut" => info.src_out_path = value.to_string(),
             _ => {}
         }
     }
@@ -263,8 +401,7 @@ fn parse_prefetch_hash_handles_formatting_variants() {
 pub fn version_check(root: &Path, package: &str) -> Option<String> {
     // Never run upstream binaries unless Nix actually sandboxes builds
     // (off by default on macOS, or with `sandbox = false`).
-    let sandbox = nix_cmd().args(["config", "show", "sandbox"]).output().ok()?;
-    if !matches!(String::from_utf8_lossy(&sandbox.stdout).trim(), "true" | "relaxed") {
+    if !sandbox_enabled() {
         return None;
     }
     let expr = version_check_expr(&flake_ref(root).ok()?, package);
@@ -384,6 +521,7 @@ in builtins.concatStringsSep "\n" ([
   ("gitRepoUrl\t" + (if src == null then "" else str (src.gitRepoUrl or "")))
   ("srcHash\t" + (if src == null then "" else str (src.outputHash or "")))
   ("srcFlatUrl\t" + srcFlatUrl)
+  ("srcOut\t" + (if src == null then "" else str (src.outPath or "")))
 ] ++ map (u: "url\t" + u) urls)
 "#,
         package = escape_nix_string(package)
@@ -530,4 +668,15 @@ in builtins.concatStringsSep "\n" (map lineFor matchingNames)
 
 fn escape_nix_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[test]
+fn check_name_matching_avoids_sibling_prefix_collisions() {
+    assert!(check_name_matches("module-nixos-services-gpt-load-basic", "gpt-load"));
+    assert!(check_name_matches("module-nixos-services-multi-scrobbler-contract", "multi-scrobbler"));
+    assert!(check_name_matches("module-nixos-services-figcraft-server-basic", "figcraft-server"));
+    assert!(!check_name_matches("module-nixos-services-figcraft-server-basic", "figcraft"));
+    assert!(check_name_matches("arcbrush-test", "arcbrush"));
+    assert!(check_name_matches("arcbrush", "arcbrush"));
+    assert!(!check_name_matches("arcbrush-server-test", "arcbrush"));
 }

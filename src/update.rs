@@ -179,7 +179,7 @@ fn run_related_checks(root: &Path, checks: &[String]) -> Vec<(String, bool, Stri
         .iter()
         .map(|check| {
             debug!("running flake check `{check}`...");
-            match nix::build_check_with_log(root, check) {
+            match nix::build_check_with_log(root, check, None) {
                 Ok((ok, log)) => (check.clone(), ok, log),
                 Err(err) => (check.clone(), false, err),
             }
@@ -203,7 +203,7 @@ fn verify_package(
         });
     }
     let (ok, build_log) = if capture_build {
-        nix::build_package_with_log(root, package)?
+        nix::build_package_with_log(root, package, None)?
     } else {
         (nix::build_package(root, package)?, String::new())
     };
@@ -381,26 +381,44 @@ fn commit_update_one(
                     Ok(outcome) => {
                         log_ai_summary(package, &outcome);
                         let ai_paths = git::changed_paths(root)?;
-                        if !ai_paths.is_empty() {
+                        if ai_paths.is_empty() {
+                            ai_outcome = Some(outcome);
+                        } else {
                             if let Err(err) = scope.verify_changed_paths(&ai_paths) {
                                 let _ = git::discard_uncommitted(root);
                                 return Err(err);
                             }
-                            after = updated_info(root, package, &before)?;
-                            if crate::verbose() {
-                                git::print_diff_stat(root)?;
+                            let edited = updated_info(root, package, &before).and_then(|info| {
+                                Ok((info, verify_package(root, package, a, &scope.related_checks, true)?))
+                            });
+                            let rejected = match edited {
+                                Ok((_, result)) if result.failed() && !verify.failed() => {
+                                    Some("a build or check that passed now fails".to_string())
+                                }
+                                Ok((info, result)) => {
+                                    (after, verify) = (info, result);
+                                    None
+                                }
+                                Err(err) => Some(err),
+                            };
+                            if let Some(reason) = rejected {
+                                warn!("{package}: discarding the AI edits: {reason}");
+                                git::discard_uncommitted(root)?;
+                            } else {
+                                if crate::verbose() {
+                                    git::print_diff_stat(root)?;
+                                }
+                                // Commit 2: AI modifications on top in nix-flavoured conventional commits.
+                                let ai_title = ai::normalize_commit_title(
+                                    outcome.commit_title.as_deref(),
+                                    package,
+                                    shown(&after.version),
+                                );
+                                commit(root, &ai_paths, &ai_title, &ai_commit_body(&outcome), a)?;
+                                ai_edited = true;
+                                ai_outcome = Some(outcome);
                             }
-                            verify = verify_package(root, package, a, &scope.related_checks, true)?;
-                            // Commit 2: AI modifications on top in nix-flavoured conventional commits.
-                            let ai_title = ai::normalize_commit_title(
-                                outcome.commit_title.as_deref(),
-                                package,
-                                shown(&after.version),
-                            );
-                            commit(root, &ai_paths, &ai_title, &ai_commit_body(&outcome), a)?;
-                            ai_edited = true;
                         }
-                        ai_outcome = Some(outcome);
                     }
                     Err(err) => {
                         warn!("{package}: AI session failed: {err}");
@@ -996,7 +1014,7 @@ fn resolve_src_hash(
     let faked = replace_hash_in_scope(bumped, old_hash, FAKE_HASH)?;
     fs::write(file, faked).map_err(|e| format!("write {}: {e}", file.display()))?;
     debug!("{package}: building to compute src hash...");
-    let (built, log) = nix::build_package_with_log(root, package)?;
+    let (built, log) = nix::build_package_with_log(root, package, None)?;
     extract_wanted_hashes(&log).into_iter().next().ok_or_else(|| {
         if built {
             "build did not report a hash mismatch for the fake src hash".to_string()
@@ -1021,7 +1039,7 @@ fn refresh_fake_hashes(root: &Path, package: &str, file: &Path) -> Result<(), St
             return Ok(());
         }
         debug!("{package}: building to compute {remaining} remaining hash(es)...");
-        let (built, log) = nix::build_package_with_log(root, package)?;
+        let (built, log) = nix::build_package_with_log(root, package, None)?;
         let wanted = extract_wanted_hashes(&log);
         if wanted.is_empty() {
             return Err(if built {
@@ -1502,15 +1520,10 @@ fn format_pr_body(
     }
     if let Some(ai) = extras.ai {
         for item in &ai.verifications {
-            let trimmed = item
-                .trim()
-                .strip_prefix("- [x] ")
-                .or_else(|| item.trim().strip_prefix("- [ ] "))
-                .or_else(|| item.trim().strip_prefix("- "))
-                .unwrap_or(item.trim());
-            if !trimmed.is_empty() {
-                verifications.push(format!("- [x] {trimmed}"));
-            }
+            let item = item.trim();
+            let text = item.strip_prefix("- ").unwrap_or(item);
+            let has_box = text.starts_with("[ ] ") || text.starts_with("[x] ");
+            verifications.push(if has_box { format!("- {text}") } else { format!("- [x] {text}") });
         }
     }
     if !verifications.is_empty() {
@@ -2020,7 +2033,10 @@ stdenv.mkDerivation {
                  BREAKING: option `services.example.old` replaced with `services.example.new`."
                     .into(),
             ),
-            verifications: vec!["`version_string` in nixosModules/example shows `0.22.1`".into()],
+            verifications: vec![
+                "`version_string` in nixosModules/example shows `0.22.1`".into(),
+                "- [ ] module test was not run".into(),
+            ],
             needs_nixpkgs_bump: Some("upstream requires Go 1.28".into()),
             ..Default::default()
         };
@@ -2046,7 +2062,8 @@ stdenv.mkDerivation {
              > **Note:** Updating `nixpkgs` is required: upstream requires Go 1.28\n\n\
              - [x] `example --version` prints `0.22.1`\n\
              - [x] `module-nixos-services-example-basic` passed\n\
-             - [x] `version_string` in nixosModules/example shows `0.22.1`\n\n\
+             - [x] `version_string` in nixosModules/example shows `0.22.1`\n\
+             - [ ] module test was not run\n\n\
              ## **Built on platform:**\n\n"
         ));
         assert!(body.contains(

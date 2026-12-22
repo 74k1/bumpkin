@@ -1,11 +1,28 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+
+/// Credentials of bumpkin. Nix must not get them: in a single-user store, a
+/// fixed-output build can read them with `impureEnvVars`.
+const CREDENTIALS: [&str; 8] = [
+    "AI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "BRAVE_API_KEY",
+    "BUMPKIN_AI_API_KEY",
+    "BUMPKIN_BRAVE_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+];
 
 pub(crate) fn nix_cmd() -> Command {
     let mut cmd = Command::new("nix");
     cmd.args(["--extra-experimental-features", "nix-command flakes"]);
+    for name in CREDENTIALS {
+        cmd.env_remove(name);
+    }
     cmd
 }
 
@@ -56,20 +73,38 @@ fn installable(root: &Path, package: &str) -> String {
     format!("path:{}#{package}", root.display())
 }
 
-/// `path:` flake ref of a checkout, for `builtins.getFlake`.
-fn flake_ref(root: &Path) -> Result<String, String> {
+/// `let` bindings `flake` and `system` for a checkout, plus [`PRELUDE`]. The
+/// flake ref is locked to the current content: pure evaluation requires that.
+fn flake_bindings(root: &Path) -> Result<String, String> {
     if !root.join("flake.nix").exists() {
         return Err("expected a flake root containing flake.nix".to_string());
     }
     let root = root
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
-    Ok(escape_nix_string(&format!("path:{}", root.display())))
+    let out = nix_cmd()
+        .args(["flake", "metadata", "--json", "--no-write-lock-file"])
+        .arg(format!("path:{}", root.display()))
+        .output()
+        .map_err(|e| format!("nix flake metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nix flake metadata:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("parse nix flake metadata: {e}"))?;
+    let url = metadata["url"].as_str().ok_or("no url in nix flake metadata")?;
+    Ok(format!(
+        "flake = builtins.getFlake \"{}\";\n  system = \"{}\";\n{PRELUDE}",
+        escape_nix_string(url),
+        current_system()?
+    ))
 }
 
+/// Evaluate `expr` in pure mode: package code (possibly edited by AI) must not
+/// read the environment or files outside the flake.
 fn eval(expr: &str) -> Result<String, String> {
     let out = nix_cmd()
-        .args(["eval", "--raw", "--impure", "--expr", expr])
+        .args(["eval", "--raw", "--expr", expr])
         .output()
         .map_err(|e| format!("nix eval: {e}"))?;
     if !out.status.success() {
@@ -109,7 +144,7 @@ fn strip_ansi_removes_colour_codes() {
 /// Other `packages.<system>` outputs whose build closure contains `package`,
 /// i.e. that are rebuilt by its update. Empty for legacyPackages-only sets.
 pub fn dependents(root: &Path, package: &str) -> Vec<String> {
-    let drvs = flake_ref(root).and_then(|flake| eval(&drv_paths_expr(&flake))).unwrap_or_default();
+    let drvs = flake_bindings(root).and_then(|flake| eval(&drv_paths_expr(&flake))).unwrap_or_default();
     let drvs: Vec<(&str, &str)> = drvs.lines().filter_map(|line| line.split_once('\t')).collect();
     let Some((_, target)) = drvs.iter().find(|(name, _)| *name == package) else {
         return Vec::new();
@@ -125,12 +160,11 @@ pub fn dependents(root: &Path, package: &str) -> Vec<String> {
         .collect()
 }
 
-fn drv_paths_expr(flake_ref: &str) -> String {
+fn drv_paths_expr(flake: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   line = name:
     let r = builtins.tryEval flakePackages.${{name}}.drvPath;
     in if r.success then name + "\t" + r.value else "";
@@ -147,33 +181,31 @@ pub fn build_package(root: &Path, package: &str) -> Result<bool, String> {
         .map_err(|e| format!("run nix build: {e}"))
 }
 
-/// Host Nix system string (`x86_64-linux`, ...), evaluated once per process.
-pub fn current_system() -> Result<&'static str, String> {
-    static SYS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    match SYS.get_or_init(|| eval("builtins.currentSystem").map(|s| s.trim().to_string())) {
-        Ok(s) => Ok(s.as_str()),
-        Err(e) => Err(e.clone()),
+/// Value of a Nix configuration setting.
+pub fn config_value(name: &str) -> Result<String, String> {
+    let out = nix_cmd()
+        .args(["config", "show", name])
+        .output()
+        .map_err(|e| format!("nix config show {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nix config show {name}: {}", String::from_utf8_lossy(&out.stderr)));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Whether Nix builds run inside the Nix sandbox (`true` or `relaxed`).
-pub fn sandbox_enabled() -> bool {
-    let Ok(out) = nix_cmd().args(["config", "show", "sandbox"]).output() else {
-        return false;
-    };
-    matches!(String::from_utf8_lossy(&out.stdout).trim(), "true" | "relaxed")
+/// Host Nix system string (`x86_64-linux`, ...), read once per process.
+pub fn current_system() -> Result<&'static str, String> {
+    static SYS: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    SYS.get_or_init(|| config_value("system")).as_deref().map_err(Clone::clone)
 }
 
 /// Build a flake check (`checks.<currentSystem>.<check>`) and capture its output.
-pub fn build_check_with_log(root: &Path, check: &str) -> Result<(bool, String), String> {
-    let system = current_system()?;
-    let target = format!("path:{}#checks.{system}.{check}", root.display());
-    let out = nix_cmd()
-        .args(["build", "--no-link", &target])
-        .output()
-        .map_err(|e| format!("run nix build check {check}: {e}"))?;
-    let log = [out.stdout, out.stderr].concat();
-    Ok((out.status.success(), String::from_utf8_lossy(&log).into_owned()))
+pub fn build_check_with_log(
+    root: &Path,
+    check: &str,
+    timeout: Option<Duration>,
+) -> Result<(bool, String), String> {
+    build_package_with_log(root, &format!("checks.{}.{check}", current_system()?), timeout)
 }
 
 /// Flake checks (`checks.<currentSystem>.*`) related to `package` (or any
@@ -181,11 +213,11 @@ pub fn build_check_with_log(root: &Path, check: &str) -> Result<(bool, String), 
 /// resolves via `referrers-closure` so checks with arbitrary names are caught
 /// without evaluating dozens of VM tests on large repos.
 pub fn related_checks(root: &Path, package: &str, extra_tokens: &[String]) -> Vec<String> {
-    let Ok(flake) = flake_ref(root) else {
+    let Ok(flake) = flake_bindings(root) else {
         return Vec::new();
     };
     let names_expr = format!(
-        r#"let flake = builtins.getFlake "{flake}"; in builtins.concatStringsSep "\n" (builtins.attrNames (flake.checks.${{builtins.currentSystem}} or {{}}))"#
+        r#"let {flake} in builtins.concatStringsSep "\n" (builtins.attrNames (flake.checks.${{system}} or {{}}))"#
     );
     let Ok(stdout) = eval(&names_expr) else {
         return Vec::new();
@@ -231,12 +263,11 @@ pub fn related_checks(root: &Path, package: &str, extra_tokens: &[String]) -> Ve
     matched
 }
 
-fn check_drv_paths_expr(flake_ref: &str, package: &str) -> String {
+fn check_drv_paths_expr(flake: &str, package: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   checks = flake.checks.${{system}} or {{}};
   pkg = flakePackages."{package}" or legacyPackages."{package}" or null;
   pkgDrv = let r = builtins.tryEval (if pkg == null then "" else pkg.drvPath); in if r.success then r.value else "";
@@ -283,11 +314,19 @@ fn check_name_matches(check: &str, token: &str) -> bool {
 }
 
 /// Build and capture the full output (hash mismatches, PR body diagnostics).
-pub fn build_package_with_log(root: &Path, package: &str) -> Result<(bool, String), String> {
-    let out = nix_cmd()
-        .args(["build", "--no-link", &installable(root, package)])
-        .output()
-        .map_err(|e| format!("run nix build: {e}"))?;
+/// `timeout` limits each derivation of the build.
+pub fn build_package_with_log(
+    root: &Path,
+    package: &str,
+    timeout: Option<Duration>,
+) -> Result<(bool, String), String> {
+    let mut cmd = nix_cmd();
+    cmd.args(["build", "--no-link", "--print-build-logs", &installable(root, package)]);
+    if let Some(timeout) = timeout {
+        // Nix reads 0 as "no limit".
+        cmd.args(["--timeout", &timeout.as_secs().max(1).to_string()]);
+    }
+    let out = cmd.output().map_err(|e| format!("run nix build: {e}"))?;
     let log = [out.stdout, out.stderr].concat();
     Ok((out.status.success(), String::from_utf8_lossy(&log).into_owned()))
 }
@@ -309,13 +348,13 @@ pub fn collect_garbage() {
 pub fn nixpkgs_rev(root: &Path) -> &'static str {
     static REV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     REV.get_or_init(|| {
-        let expr = |flake| format!(r#"(builtins.getFlake "{flake}").inputs.nixpkgs.rev or """#);
-        flake_ref(root).and_then(|flake| eval(&expr(flake))).unwrap_or_default()
+        let expr = |flake| format!(r#"let {flake} in flake.inputs.nixpkgs.rev or """#);
+        flake_bindings(root).and_then(|flake| eval(&expr(flake))).unwrap_or_default()
     })
 }
 
 pub fn package_info(root: &Path, package: &str) -> Result<PackageInfo, String> {
-    let stdout = eval(&package_info_expr(&flake_ref(root)?, package))
+    let stdout = eval(&package_info_expr(&flake_bindings(root)?, package))
         .map_err(|e| format!("eval package info failed:\n{e}"))?;
     let mut info = PackageInfo::default();
     for (key, value) in stdout.lines().filter_map(|line| line.split_once('\t')) {
@@ -341,7 +380,7 @@ pub fn package_info(root: &Path, package: &str) -> Result<PackageInfo, String> {
 /// Sources of `package` on the systems other than the current one where it
 /// is available. Binary releases have one per system.
 pub fn other_system_srcs(root: &Path, package: &str) -> Result<Vec<SystemSrc>, String> {
-    let stdout = eval(&other_system_srcs_expr(&flake_ref(root)?, package))
+    let stdout = eval(&other_system_srcs_expr(&flake_bindings(root)?, package))
         .map_err(|e| format!("eval sources of other systems failed:\n{e}"))?;
     Ok(stdout
         .lines()
@@ -401,12 +440,12 @@ fn parse_prefetch_hash_handles_formatting_variants() {
 pub fn version_check(root: &Path, package: &str) -> Option<String> {
     // Never run upstream binaries unless Nix actually sandboxes builds
     // (off by default on macOS, or with `sandbox = false`).
-    if !sandbox_enabled() {
+    if !matches!(config_value("sandbox").as_deref(), Ok("true" | "relaxed")) {
         return None;
     }
-    let expr = version_check_expr(&flake_ref(root).ok()?, package);
+    let expr = version_check_expr(&flake_bindings(root).ok()?, package);
     let out = nix_cmd()
-        .args(["build", "--no-link", "--print-out-paths", "--impure", "--timeout", "60"])
+        .args(["build", "--no-link", "--print-out-paths", "--timeout", "60"])
         .args(["--expr", &expr])
         .output()
         .ok()?;
@@ -414,12 +453,11 @@ pub fn version_check(root: &Path, package: &str) -> Option<String> {
     Some(hit.trim().rsplit('/').next()?.to_string())
 }
 
-fn version_check_expr(flake_ref: &str, package: &str) -> String {
+fn version_check_expr(flake: &str, package: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   package = flakePackages."{package}" or legacyPackages."{package}";
 in derivation {{
   name = "bumpkin-version-check";
@@ -442,7 +480,7 @@ in derivation {{
 }
 
 pub fn build_update_script(root: &Path, package: &str) -> Result<String, String> {
-    let expr = update_script_expr(&flake_ref(root)?, package);
+    let expr = update_script_expr(&flake_bindings(root)?, package);
     let out = nix_cmd()
         .args(["build", "--no-link", "--print-out-paths", "--impure", "--expr", &expr])
         .output()
@@ -459,7 +497,7 @@ pub fn build_update_script(root: &Path, package: &str) -> Result<String, String>
 
 /// Packages whose `meta.maintainers` contain `maintainer`, sorted by name.
 pub fn packages_by_maintainer(root: &Path, maintainer: &str) -> Result<Vec<Package>, String> {
-    let stdout = eval(&maintainer_query_expr(&flake_ref(root)?, maintainer))?;
+    let stdout = eval(&maintainer_query_expr(&flake_bindings(root)?, maintainer))?;
     let mut packages = Vec::new();
     for line in stdout.lines() {
         let mut fields = line.splitn(3, '\t');
@@ -473,10 +511,9 @@ pub fn packages_by_maintainer(root: &Path, maintainer: &str) -> Result<Vec<Packa
     Ok(packages)
 }
 
-/// Shared bindings; expects `flake` in scope. Not passed through `format!`,
+/// Shared bindings; expects `flake` and `system` in scope. Not passed through `format!`,
 /// so braces are literal here.
 const PRELUDE: &str = r#"
-  system = builtins.currentSystem;
   flakePackages = flake.packages.${system} or {};
   legacyPackages = flake.legacyPackages.${system} or {};
   # `meta.position` relative to the flake root; "" when unknown or outside it.
@@ -489,12 +526,11 @@ const PRELUDE: &str = r#"
     in if builtins.substring 0 n position == prefix then builtins.substring n (-1) position else "";
 "#;
 
-fn package_info_expr(flake_ref: &str, package: &str) -> String {
+fn package_info_expr(flake: &str, package: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   package = flakePackages."{package}" or legacyPackages."{package}" or (throw "package `{package}` not found");
   src = package.src or null;
   str = value: let r = builtins.tryEval (builtins.toString value); in if r.success then r.value else "";
@@ -528,12 +564,11 @@ in builtins.concatStringsSep "\n" ([
     )
 }
 
-fn other_system_srcs_expr(flake_ref: &str, package: &str) -> String {
+fn other_system_srcs_expr(flake: &str, package: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   systems = builtins.attrNames ((flake.packages or {{}}) // (flake.legacyPackages or {{}}));
   line = s:
     let
@@ -550,12 +585,11 @@ in builtins.concatStringsSep "\n" (map line (builtins.filter (s: s != system) sy
     )
 }
 
-fn update_script_expr(flake_ref: &str, package: &str) -> String {
+fn update_script_expr(flake: &str, package: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   inputNames = builtins.attrNames (flake.inputs or {{}});
   wrapperPkgs =
     if legacyPackages ? writeShellScriptBin then legacyPackages
@@ -606,12 +640,11 @@ in normalize script
     )
 }
 
-fn maintainer_query_expr(flake_ref: &str, maintainer: &str) -> String {
+fn maintainer_query_expr(flake: &str, maintainer: &str) -> String {
     format!(
         r#"
 let
-  flake = builtins.getFlake "{flake_ref}";
-  {PRELUDE}
+  {flake}
   packages = legacyPackages // flakePackages;
   needle = "{maintainer}";
   altNeedle =

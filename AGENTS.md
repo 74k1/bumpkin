@@ -141,4 +141,14 @@ Committing and PRs:
   and a version check that runs `bin/*` inside a Nix derivation (skipped unless the Nix
   sandbox is on, so upstream binaries never run unsandboxed).
 
+AI (`--ai`):
+- The model controls package code, so evaluation after an edit must be pure
+  (`nix::eval`, no `--impure`), and `nix_cmd` removes the credentials from the
+  environment. Only `build_update_script` is impure; it runs before the AI.
+- `--ai` needs `sandbox = true`; `relaxed` lets a package leave the sandbox.
+- Only directories named after the package are writable as a whole. Other files
+  that refer to the package are writable one by one.
+- Commit mode discards AI edits that break a passing package. In-place mode keeps
+  them in the working tree and returns an error.
+
 Not supported: multi-platform builds, CVE checks, registry version lookups, parallel batch runs.

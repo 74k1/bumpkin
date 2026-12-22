@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Args, nix};
@@ -27,6 +27,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_MAX_TOKENS: u32 = 8192;
 const BRAVE_SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const MAX_FETCH_BYTES: usize = 24 * 1024;
+const MAX_TOOL_BYTES: usize = 64 * 1024;
 const MAX_READ_LINES: usize = 300;
 const MAX_BUILD_TAIL_LINES: usize = 120;
 const MAX_REDIRECTS: usize = 5;
@@ -78,6 +79,11 @@ pub fn resolve_config(a: &Args) -> Result<Option<AiConfig>, String> {
         return Ok(None);
     };
     let mode = AiMode::parse(mode_str)?;
+    // Bumpkin builds what the AI writes. With `relaxed`, a package can set
+    // `__noChroot` to leave the sandbox.
+    if nix::config_value("sandbox")? != "true" {
+        return Err("AI mode needs the Nix setting `sandbox = true`".into());
+    }
     let api_spec = a
         .ai_api
         .clone()
@@ -262,8 +268,9 @@ pub fn discover_scope(
         && !is_forbidden_repo_path(rel)
     {
         let name = pkg.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, "package.nix" | "default.nix")
-            && let Some(dir) = pkg.parent().filter(|d| *d != canon_root)
+        if let Some(dir) = pkg.parent().filter(|d| *d != canon_root)
+            && (name == "package.nix"
+                || name == "default.nix" && dir.file_name().is_some_and(|n| n == package))
         {
             writable_dirs.push(dir.to_path_buf());
         } else {
@@ -293,10 +300,10 @@ pub fn discover_scope(
         }
         let Ok(content) = fs::read_to_string(&path) else { continue };
         let in_mod_tree = comps.iter().any(|c| matches!(*c, "modules" | "nixos" | "tests"));
-        let is_mod_or_test = in_mod_tree
-            || ["mkOption", "mkEnableOption", "mkPackageOption", "runNixOSTest"]
-                .iter()
-                .any(|m| content.contains(m));
+        let defines_module = ["mkOption", "mkEnableOption", "mkPackageOption", "runNixOSTest"]
+            .iter()
+            .any(|m| content.contains(m));
+        let is_mod_or_test = in_mod_tree || defines_module;
         let path_matches = comps.iter().any(|c| *c == package || c.strip_suffix(".nix") == Some(package));
         if !is_mod_or_test || (!path_matches && !contains_nix_token(&content, package)) {
             continue;
@@ -307,18 +314,20 @@ pub fn discover_scope(
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let parent = path.parent();
         let parent_name = parent.and_then(|p| p.file_name()).and_then(|n| n.to_str());
-        if (file_name == "default.nix" || parent_name == Some(package))
+        // Only a directory with the name of the package belongs to it. Any
+        // other `default.nix` can be the import list of unrelated modules.
+        if parent_name == Some(package)
             && let Some(dir) = parent.filter(|d| *d != canon_root)
         {
             writable_dirs.push(dir.to_path_buf());
-            if let Some(n) = parent_name {
-                module_tokens.push(n.to_string());
-            }
         } else {
             writable_files.push(path.clone());
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| *s != "default") {
-                module_tokens.push(stem.to_string());
-            }
+            let token = if file_name == "default.nix" {
+                parent_name.filter(|_| defines_module)
+            } else {
+                path.file_stem().and_then(|s| s.to_str())
+            };
+            module_tokens.extend(token.map(str::to_string));
         }
     }
 
@@ -446,6 +455,12 @@ fn existing_src_dir(info: Option<&nix::PackageInfo>) -> Option<PathBuf> {
     (path.is_absolute() && path.is_dir()).then(|| path.canonicalize().ok()).flatten()
 }
 
+/// Arguments of a tool call. Some servers send "" for a call without arguments.
+fn tool_args(raw: &str) -> Result<Value, String> {
+    let raw = if raw.trim().is_empty() { "{}" } else { raw };
+    serde_json::from_str(raw).map_err(|e| format!("tool arguments are not valid JSON: {e}"))
+}
+
 /// Run the Freehand-style AI loop for one package.
 pub fn run_session(
     cfg: &AiConfig,
@@ -503,8 +518,15 @@ pub fn run_session(
         let mut finished: Option<FinishArgs> = None;
         for call in &reply.tool_calls {
             let name = call.function.name.as_str();
-            let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
             debug!("{package}: AI tool {name}({})", truncate_chars(&call.function.arguments, 160));
+            let args = match tool_args(&call.function.arguments) {
+                Ok(args) => args,
+                Err(e) => {
+                    messages.push(ChatMessage::tool(call.id.clone(), format!("ERROR: {e}")));
+                    turn_tags.push(Some(turn));
+                    continue;
+                }
+            };
 
             let res = match name {
                 "read_file" => tool_read_file(scope, src_dir.as_deref(), &session_dir.logs_dir, &args),
@@ -512,7 +534,8 @@ pub fn run_session(
                 "edit_file" => tool_edit_file(scope, &args),
                 "nix_build" => {
                     builds += 1;
-                    let r = tool_nix_build(root, package, scope, &session_dir.logs_dir, builds, &args);
+                    let timeout = SESSION_TIMEOUT.saturating_sub(started.elapsed());
+                    let r = tool_nix_build(root, package, scope, &session_dir.logs_dir, builds, timeout, &args);
                     if args.get("target").and_then(Value::as_str).unwrap_or("package") == "package"
                         && let Some(dir) = nix::package_info(root, package).ok().as_ref().and_then(|i| existing_src_dir(Some(i)))
                     {
@@ -696,7 +719,7 @@ fn tool_read_file(scope: &Scope, src_dir: Option<&Path>, logs_dir: &Path, args: 
     if start > lines.len() {
         return Ok(format!("(file `{raw}` has only {} lines)", lines.len()));
     }
-    let end = end_opt.unwrap_or(start + MAX_READ_LINES - 1).min(start + MAX_READ_LINES - 1).min(lines.len());
+    let end = end_opt.unwrap_or(usize::MAX).min(start + MAX_READ_LINES - 1).min(lines.len()).max(start);
     let mut out = format!("File `{raw}` (lines {start}-{end} of {}):\n", lines.len());
     for (i, line) in lines[start - 1..end].iter().enumerate() {
         out.push_str(&format!("{:>4}: {line}\n", start + i));
@@ -704,7 +727,7 @@ fn tool_read_file(scope: &Scope, src_dir: Option<&Path>, logs_dir: &Path, args: 
     if end < lines.len() {
         out.push_str(&format!("... ({} more lines; use start_line={})\n", lines.len() - end, end + 1));
     }
-    Ok(out)
+    Ok(truncate_chars(&out, MAX_TOOL_BYTES))
 }
 
 fn tool_list_dir(scope: &Scope, src_dir: Option<&Path>, logs_dir: &Path, args: &Value) -> Result<String, String> {
@@ -793,19 +816,17 @@ fn tool_nix_build(
     scope: &Scope,
     logs_dir: &Path,
     build_num: usize,
+    timeout: Duration,
     args: &Value,
 ) -> Result<String, String> {
-    if !nix::sandbox_enabled() {
-        return Err("Nix sandbox is disabled; refusing AI-triggered nix build".into());
-    }
     let target = args.get("target").and_then(Value::as_str).unwrap_or("package");
     let (ok, log) = if target == "package" {
-        nix::build_package_with_log(root, package)?
+        nix::build_package_with_log(root, package, Some(timeout))?
     } else if let Some(check) = target.strip_prefix("check:") {
         if !scope.related_checks.iter().any(|c| c == check) {
             return Err(format!("check `{check}` is not in allowed checks: {:?}", scope.related_checks));
         }
-        nix::build_check_with_log(root, check)?
+        nix::build_check_with_log(root, check, Some(timeout))?
     } else {
         return Err(format!("unsupported target `{target}` (expected `package` or `check:<name>`)"));
     };
@@ -822,17 +843,16 @@ fn tool_web_fetch(args: &Value) -> Result<String, String> {
     let url = args.get("url").and_then(Value::as_str).ok_or("web_fetch requires string `url`")?;
     let mut current = url.trim().to_string();
     for hop in 0..=MAX_REDIRECTS {
-        validate_public_url(&current)?;
-        let (status, headers, body) = curl_get_no_follow(&current)?;
+        let resolve = check_public_url(&current)?;
+        let (status, redirect, body) = curl_get_no_follow(&current, resolve.as_deref())?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
                 return Err(format!("too many redirects fetching {url}"));
             }
-            let loc = headers
-                .lines()
-                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()))
-                .ok_or_else(|| format!("redirect HTTP {status} without Location header"))?;
-            current = resolve_redirect_url(&current, &loc)?;
+            if redirect.is_empty() {
+                return Err(format!("redirect HTTP {status} without Location header"));
+            }
+            current = redirect;
             continue;
         }
         let text = if body.iter().take(4096).any(|&b| b == 0) {
@@ -910,7 +930,10 @@ fn tool_trim_context(messages: &mut [ChatMessage], turn_tags: &[Option<usize>], 
 // URL / SSRF safety & curl helpers
 // ---------------------------------------------------------------------------
 
-fn validate_public_url(url: &str) -> Result<(), String> {
+/// Refuse URLs of non-public hosts. For a host name, return the checked
+/// addresses as a curl `--resolve` value: curl must not do a second DNS lookup,
+/// which can give a different answer.
+fn check_public_url(url: &str) -> Result<Option<String>, String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -928,16 +951,22 @@ fn validate_public_url(url: &str) -> Result<(), String> {
         return Err(format!("refusing private/local host `{host}`"));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return is_public_ip(ip).then_some(()).ok_or_else(|| format!("refusing non-public IP `{ip}`"));
+        return is_public_ip(ip).then_some(None).ok_or_else(|| format!("refusing non-public IP `{ip}`"));
     }
-    let mut any = false;
+    let mut ips = Vec::new();
     for addr in (host.as_str(), port).to_socket_addrs().map_err(|e| format!("DNS failed for `{host}`: {e}"))? {
-        any = true;
         if !is_public_ip(addr.ip()) {
             return Err(format!("host `{host}` resolved to non-public IP `{}`", addr.ip()));
         }
+        ips.push(match addr.ip() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        });
     }
-    any.then_some(()).ok_or_else(|| format!("host `{host}` resolved to no addresses"))
+    if ips.is_empty() {
+        return Err(format!("host `{host}` resolved to no addresses"));
+    }
+    Ok(Some(format!("{host}:{port}:{}", ips.join(","))))
 }
 
 fn split_host_port(authority: &str, https: bool) -> Result<(String, u16), String> {
@@ -988,22 +1017,6 @@ fn is_public_v4(v4: Ipv4Addr) -> bool {
         && a != 0
 }
 
-fn resolve_redirect_url(current: &str, location: &str) -> Result<String, String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.to_string());
-    }
-    let (scheme, rest) = current.split_once("://").ok_or_else(|| format!("malformed URL `{current}`"))?;
-    if let Some(after) = location.strip_prefix("//") {
-        return Ok(format!("{scheme}://{after}"));
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if location.starts_with('/') {
-        return Ok(format!("{scheme}://{authority}{location}"));
-    }
-    let base_dir = current.rsplit_once('/').map_or(current, |(p, _)| p);
-    Ok(format!("{base_dir}/{location}"))
-}
-
 fn curl_with_config(args: &[&str], config_stdin: &str) -> Result<std::process::Output, String> {
     let mut child = Command::new("curl")
         .args(args)
@@ -1021,24 +1034,23 @@ fn curl_with_config(args: &[&str], config_stdin: &str) -> Result<std::process::O
     child.wait_with_output().map_err(|e| format!("wait curl: {e}"))
 }
 
-fn curl_get_no_follow(url: &str) -> Result<(u16, String, Vec<u8>), String> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let header_file = env::temp_dir().join(format!("bumpkin-hdr-{}-{stamp}", std::process::id()));
-    let out = Command::new("curl")
-        .args(["-sS", "--max-time", "30", "--max-filesize", "2097152", "--proto", "=http,https"])
-        .args(["-H", "User-Agent: bumpkin-ai/1", "-D", &header_file.to_string_lossy()])
-        .args(["-w", "\n%{http_code}", url])
-        .output()
-        .map_err(|e| format!("curl {url}: {e}"))?;
-    let headers = fs::read_to_string(&header_file).unwrap_or_default();
-    let _ = fs::remove_file(&header_file);
+/// GET `url` and return the HTTP status, the redirect target ("" if none) and the body.
+fn curl_get_no_follow(url: &str, resolve: Option<&str>) -> Result<(u16, String, Vec<u8>), String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "--globoff", "--max-time", "30", "--max-filesize", "2097152", "--proto", "=http,https"])
+        .args(["-H", "User-Agent: bumpkin-ai/1", "-w", "\n%{http_code} %{redirect_url}"]);
+    if let Some(resolve) = resolve {
+        cmd.args(["--resolve", resolve]);
+    }
+    let out = cmd.arg(url).output().map_err(|e| format!("curl {url}: {e}"))?;
     if !out.status.success() {
         return Err(format!("fetch {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let split = out.stdout.iter().rposition(|&b| b == b'\n').ok_or("unexpected curl status output")?;
-    let code = String::from_utf8_lossy(&out.stdout[split + 1..]);
-    let status = code.trim().parse::<u16>().map_err(|_| format!("invalid HTTP status `{code}`"))?;
-    Ok((status, headers, out.stdout[..split].to_vec()))
+    let trailer = String::from_utf8_lossy(&out.stdout[split + 1..]);
+    let (code, redirect) = trailer.split_once(' ').ok_or("unexpected curl status output")?;
+    let status = code.parse::<u16>().map_err(|_| format!("invalid HTTP status `{code}`"))?;
+    Ok((status, redirect.to_string(), out.stdout[..split].to_vec()))
 }
 
 fn url_encode(s: &str) -> String {
@@ -1128,8 +1140,13 @@ struct AssistantReply {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     tool_calls: Vec<ToolCall>,
+}
+
+/// Some servers send `"tool_calls": null` for a reply without tool calls.
+fn null_as_empty<'de, D: Deserializer<'de>>(value: D) -> Result<Vec<ToolCall>, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1156,6 +1173,8 @@ struct FinishArgs {
 struct AnthropicResponse {
     #[serde(default)]
     content: Vec<AnthropicBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
     #[serde(default)]
     error: Option<ApiError>,
 }
@@ -1344,6 +1363,9 @@ fn parse_anthropic_response(status: u16, body: &str) -> Result<AssistantReply, S
     if !(200..300).contains(&status) {
         return Err(format!("AI API returned HTTP {status}: {}", truncate_chars(body, 500)));
     }
+    if parsed.stop_reason.as_deref() == Some("max_tokens") {
+        return Err(format!("AI reply was cut off at {ANTHROPIC_MAX_TOKENS} tokens"));
+    }
     let (mut texts, mut tool_calls) = (Vec::new(), Vec::new());
     for block in parsed.content {
         match block {
@@ -1418,7 +1440,7 @@ fn tool_specs(include_search: bool) -> Vec<ToolSpec> {
                 "commit_title": { "type": "string", "description": "Nix-flavoured conventional commit title for AI edits" },
                 "commit_body": { "type": "string" },
                 "pr_description": { "type": "string", "description": "Concise markdown added below the PR opening line (module updates, links, BREAKING notices)" },
-                "verifications": { "type": "array", "items": { "type": "string" } },
+                "verifications": { "type": "array", "items": { "type": "string" }, "description": "Checks you did. Start an item with `- [ ] ` if you did not run it or it failed" },
                 "needs_nixpkgs_bump": { "type": "string", "description": "Reason nixpkgs must be bumped (do not edit flake.lock)" }
             }}),
         ),
@@ -1474,17 +1496,18 @@ fn write_log_file(logs_dir: &Path, name: &str, content: &str) -> Result<String, 
     Ok(name.to_string())
 }
 
+/// The end of `text`: at most `max_lines` lines and `MAX_TOOL_BYTES` bytes.
 fn tail_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines {
-        text.to_string()
-    } else {
-        format!(
-            "... ({} earlier lines omitted; read full file in `logs/`) ...\n{}",
-            lines.len() - max_lines,
-            lines[lines.len() - max_lines..].join("\n")
-        )
+    let tail = lines[lines.len().saturating_sub(max_lines)..].join("\n");
+    let mut start = tail.len().saturating_sub(MAX_TOOL_BYTES);
+    while !tail.is_char_boundary(start) {
+        start += 1;
     }
+    if start == 0 && lines.len() <= max_lines {
+        return tail;
+    }
+    format!("... (earlier output omitted; read full file in `logs/`) ...\n{}", &tail[start..])
 }
 
 fn truncate_chars(text: &str, max_bytes: usize) -> String {
@@ -1594,9 +1617,9 @@ mod tests {
             "http://[::1]/x",
             "https://user:pass@1.1.1.1/",
         ] {
-            assert!(validate_public_url(blocked).is_err(), "{blocked} should be blocked");
+            assert!(check_public_url(blocked).is_err(), "{blocked} should be blocked");
         }
-        assert!(validate_public_url("https://1.1.1.1/test").is_ok());
+        assert_eq!(check_public_url("https://1.1.1.1/test"), Ok(None));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
@@ -1679,5 +1702,56 @@ mod tests {
         assert!(contains_nix_token(r#"mkPackageOption tixpkgs "gpt-load" {}"#, "gpt-load"));
         assert!(!contains_nix_token(r#"mkPackageOption tixpkgs "figcraft-server" {}"#, "figcraft"));
         assert!(contains_nix_token("pkgs.arcbrush", "arcbrush"));
+    }
+
+    #[test]
+    fn import_lists_do_not_open_their_directory() {
+        let repo = temp_repo();
+        let imports = "{ imports = [ ./services/gpt-load ./services/figcraft-server ]; }";
+        fs::write(repo.join("modules/nixos/default.nix"), imports).unwrap();
+        fs::write(repo.join("pkgs/default.nix"), "{ inherit gpt-load; }").unwrap();
+        for package_file in ["pkgs/gp/gpt-load/package.nix", "pkgs/default.nix"] {
+            let scope = discover_scope(&repo, "gpt-load", Some(&repo.join(package_file))).unwrap();
+            assert!(scope.resolve_write(package_file).is_ok());
+            assert!(scope.resolve_write("modules/nixos/default.nix").is_ok());
+            assert!(scope.resolve_write("modules/nixos/services/gpt-load/README.md").is_ok());
+            assert!(scope.resolve_write("modules/nixos/services/figcraft-server/default.nix").is_err());
+            assert!(scope.resolve_write("pkgs/zu/zui.nix").is_err());
+        }
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_file_bounds_long_lines_and_reversed_ranges() {
+        let repo = temp_repo();
+        fs::write(repo.join("pkgs/zu/bundle.min.js"), "x".repeat(1_000_000)).unwrap();
+        fs::write(repo.join("pkgs/zu/lines"), "line\n".repeat(20)).unwrap();
+        let scope = discover_scope(&repo, "zui", None).unwrap();
+        let read = |args: Value| tool_read_file(&scope, None, &repo, &args).unwrap();
+        assert!(read(json!({ "path": "pkgs/zu/bundle.min.js" })).len() < MAX_TOOL_BYTES + 100);
+        assert!(read(json!({ "path": "pkgs/zu/lines", "start_line": 10, "end_line": 5 })).contains("(lines 10-10 of 20)"));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn tail_lines_keeps_the_end_within_the_byte_limit() {
+        assert_eq!(tail_lines("a\nb", 2), "a\nb");
+        assert!(tail_lines("a\nb\nc", 2).ends_with("...\nb\nc"));
+        let tail = tail_lines(&format!("{}error", "é".repeat(MAX_TOOL_BYTES)), 2);
+        assert!(tail.ends_with("éerror") && tail.len() < MAX_TOOL_BYTES + 100);
+    }
+
+    #[test]
+    fn incomplete_replies_are_errors() {
+        assert!(tool_args(r#"{"commit_title":"fix(foo): trunc"#).is_err());
+        assert_eq!(tool_args("").unwrap(), json!({}));
+        let cut_off = r#"{"content":[{"type":"tool_use","id":"t","name":"finish","input":{}}],"stop_reason":"max_tokens"}"#;
+        assert!(parse_anthropic_response(200, cut_off).is_err());
+    }
+
+    #[test]
+    fn null_tool_calls_mean_none() {
+        let json = r#"{"choices":[{"message":{"role":"assistant","content":"hi","tool_calls":null}}]}"#;
+        assert!(parse_openai_response(200, json).unwrap().tool_calls.is_empty());
     }
 }
